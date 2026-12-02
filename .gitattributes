@@ -2,3 +2,4 @@
 *.db binary
 *.png binary
 *.webp binary
+*.binpb binary

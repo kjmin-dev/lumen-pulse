@@ -48,3 +48,14 @@ jobs:
           install_args: rust
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:rust
+
+  gates:
+    name: Performance gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run bench

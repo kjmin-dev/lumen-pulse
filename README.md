@@ -15,10 +15,11 @@ Lumen Pulse replaces multi-gigabyte observability stacks (Grafana + Loki + Tempo
 | Path                         | Stack                                              | Purpose                                                                                                                           |
 | ---------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `crates/lumen-pulse-query`   | Rust 1.100                                         | Pipe-filter DSL parser (`service:`, `status:`, `level:`, `duration:>150ms`, `"phrase" \| limit N`) and parameterized SQL compiler |
+| `crates/lumen-pulse-otlp`    | Rust 1.100, `prost`, Flate2                        | OTLP/HTTP trace and log decoding (Protobuf and OTLP/JSON, gzip/deflate) into storage records with partial-success accounting      |
 | `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | `PulseStore` for spans, FTS5 logs, RUM beacons, compressed attribute blobs, and 10s latency rollups                               |
-| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `seed`, `query`) exposing `/v1/traces`, `/v1/logs`, `/v1/rum`, `/api/spans`, `/api/rollups` |
+| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `seed`, `query`, `bench`): OTLP/RUM ingestion, query API, and TTL retention                 |
 | `packages/web`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` zero-dependency W3C `traceparent`, `RumCollector` (`sendBeacon`), and `@lumen-ticks/core` series formatter     |
-| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Micro-APM console with live DSL filtering, p95 latency chart, and correlated log/trace view                                       |
+| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Micro-APM console: DSL span/log search, p50/p95 rollup chart, and trace waterfall with correlated logs                            |
 
 ## Quickstart
 
@@ -28,19 +29,47 @@ mise install
 mise run check
 ```
 
-Seed a local telemetry store and run a pipe-filter query:
+Seed 15 minutes of synthetic traces, logs, and Web Vitals, query them, and serve them:
 
 ```sh
 cargo run -p lumen-pulse -- seed pulse.db
 cargo run -p lumen-pulse -- query pulse.db 'service:checkout status:error duration:>200ms'
-cargo run -p lumen-pulse -- serve --db pulse.db --listen 127.0.0.1:4318
+cargo run -p lumen-pulse -- query --logs pulse.db 'level:error "deadline exceeded"'
+cargo run -p lumen-pulse -- serve --db pulse.db --listen 127.0.0.1:4318 --retention-hours 72
 ```
 
-Launch the Micro-APM web console:
+Launch the Micro-APM web console (the Vite dev server proxies `/api` to `LUMEN_PULSE_URL`, default `http://127.0.0.1:4318`):
 
 ```sh
 pnpm dev:console
 ```
+
+## Sending OpenTelemetry data
+
+`lumen-pulse serve` listens on the standard OTLP/HTTP port, so unmodified OpenTelemetry SDKs and Collectors export to it with only an endpoint setting:
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # or http/json
+export OTEL_EXPORTER_OTLP_COMPRESSION=gzip         # optional
+```
+
+| Route                  | Accepts                                                                                                                           |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/traces`      | OTLP `ExportTraceServiceRequest` as `application/x-protobuf` or `application/json`, optional `gzip`/`deflate`; native JSON arrays |
+| `POST /v1/logs`        | OTLP `ExportLogsServiceRequest` (same encodings); log records keep their `trace_id` for trace correlation                         |
+| `POST /v1/rum`         | `@lumen-pulse/web` `RumCollector` batches (any content type, so `navigator.sendBeacon` needs no CORS preflight)                   |
+| `GET /api/spans?q=`    | Pipe-filter DSL span search                                                                                                       |
+| `GET /api/logs?q=`     | Pipe-filter DSL log search; text terms use FTS5 phrases                                                                           |
+| `GET /api/traces/{id}` | One trace's spans and correlated logs                                                                                             |
+| `GET /api/rollups`     | 10s p50/p95/max buckets; `service`, `sinceMs`, and `combined=true` (all services merged) parameters                               |
+| `GET /api/stats`       | Stored span, log, and RUM counts                                                                                                  |
+
+Ingestion answers with OTLP responses (`partialSuccess` when spans with invalid IDs are rejected) and `google.rpc.Status` errors, and allows cross-origin browser exporters. See [docs/design.md](docs/design.md#6-otlphttp-ingestion) for the field mapping.
+
+## Performance gates
+
+`mise run bench` (also a CI job) builds in release mode and fails when a [design gate](docs/design.md#5-measurement-gates) is missed: batch span ingestion, FTS5 + service log query p95 on 1M rows, and idle server RSS. The browser SDK size gate runs in `mise run check:js`.
 
 ## Browser RUM & W3C Trace Context
 

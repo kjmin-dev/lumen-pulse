@@ -15,11 +15,12 @@ Lumen Pulse replaces multi-gigabyte observability stacks (Grafana + Loki + Tempo
 | Path                         | Stack                                              | Purpose                                                                                                                           |
 | ---------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `crates/lumen-pulse-query`   | Rust 1.100                                         | Pipe-filter DSL parser (`service:`, `status:`, `level:`, `duration:>150ms`, `"phrase" \| limit N`) and parameterized SQL compiler |
-| `crates/lumen-pulse-otlp`    | Rust 1.100, `prost`, Flate2                        | OTLP/HTTP trace and log decoding (Protobuf and OTLP/JSON, gzip/deflate) into storage records with partial-success accounting      |
-| `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | `PulseStore` for spans, FTS5 logs, RUM beacons, compressed attribute blobs, and 10s latency rollups                               |
-| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `seed`, `query`, `bench`): OTLP/RUM ingestion, query API, and TTL retention                 |
+| `crates/lumen-pulse-otlp`    | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP trace and log decoding (Protobuf and OTLP/JSON, gzip/zstd/deflate) into storage records with partial-success accounting |
+| `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | `PulseStore` for spans, FTS5 logs, RUM beacons, compressed attribute blobs, 10s latency rollups, and versioned schema migrations  |
+| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `seed`, `query`, `bench`): OTLP/RUM ingestion, query API, SSE live tail, and TTL retention  |
 | `packages/web`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` zero-dependency W3C `traceparent`, `RumCollector` (`sendBeacon`), and `@lumen-ticks/core` series formatter     |
-| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Micro-APM console: DSL span/log search, p50/p95 rollup chart, and trace waterfall with correlated logs                            |
+| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Micro-APM console: DSL span/log search, live tail, p50/p95 rollup chart, and trace waterfall with correlated logs                 |
+| `e2e/sdk`                    | Node.js, Go, and Rust OpenTelemetry SDKs           | `mise run e2e:sdk`: real SDK exporters against a real server, checking storage, query API, and live tail                          |
 
 ## Quickstart
 
@@ -51,25 +52,28 @@ pnpm dev:console
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # or http/json
-export OTEL_EXPORTER_OTLP_COMPRESSION=gzip         # optional
+export OTEL_EXPORTER_OTLP_COMPRESSION=gzip         # optional; zstd also accepted
 ```
 
 | Route                  | Accepts                                                                                                                           |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /v1/traces`      | OTLP `ExportTraceServiceRequest` as `application/x-protobuf` or `application/json`, optional `gzip`/`deflate`; native JSON arrays |
+| `POST /v1/traces`      | OTLP `ExportTraceServiceRequest` as `application/x-protobuf` or `application/json`, optional `gzip`/`zstd`/`deflate`; JSON arrays |
 | `POST /v1/logs`        | OTLP `ExportLogsServiceRequest` (same encodings); log records keep their `trace_id` for trace correlation                         |
 | `POST /v1/rum`         | `@lumen-pulse/web` `RumCollector` batches (any content type, so `navigator.sendBeacon` needs no CORS preflight)                   |
 | `GET /api/spans?q=`    | Pipe-filter DSL span search                                                                                                       |
 | `GET /api/logs?q=`     | Pipe-filter DSL log search; text terms use FTS5 phrases                                                                           |
 | `GET /api/traces/{id}` | One trace's spans and correlated logs                                                                                             |
 | `GET /api/rollups`     | 10s p50/p95/max buckets; `service`, `sinceMs`, and `combined=true` (all services merged) parameters                               |
-| `GET /api/stats`       | Stored span, log, and RUM counts                                                                                                  |
+| `GET /api/tail?q=`     | Server-Sent Events live tail of spans and logs matching the DSL as they commit; `kind=spans\|logs` narrows it                     |
+| `GET /api/stats`       | Stored span, log, and RUM counts, and open live-tail streams                                                                      |
 
 Ingestion answers with OTLP responses (`partialSuccess` when spans with invalid IDs are rejected) and `google.rpc.Status` errors, and allows cross-origin browser exporters. See [docs/design.md](docs/design.md#6-otlphttp-ingestion) for the field mapping.
 
 ## Performance gates
 
-`mise run bench` (also a CI job) builds in release mode and fails when a [design gate](docs/design.md#5-measurement-gates) is missed: batch span ingestion, FTS5 + service log query p95 on 1M rows, and idle server RSS. The browser SDK size gate runs in `mise run check:js`.
+`mise run bench` (also a CI job) builds in release mode and fails when a [design gate](docs/design.md#5-measurement-gates) is missed: batch span ingestion, FTS5 + service log query p95 on 1M rows, live tail p99 latency at 2,000 events/sec, and idle server RSS. The browser SDK size gate runs in `mise run check:js`.
+
+`mise run e2e:sdk` (CI job `SDK interop`, needs Go) exports a three-level trace and span-correlated logs with the official Node.js, Go, and Rust OpenTelemetry SDKs (Protobuf and JSON; none, gzip, and zstd compression) to a real server and checks the stored trace tree, the DSL search endpoints, and a live-tail subscription.
 
 ## Browser RUM & W3C Trace Context
 

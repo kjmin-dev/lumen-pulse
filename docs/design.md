@@ -11,7 +11,7 @@
 
 ## 2. Core principles
 
-1. **Hot columns indexed, cold attributes compressed.** High-cardinality filter columns (`trace_id`, `service`, `status`, `started_at_ms`, `duration_ms`) live as native SQLite B-tree columns; arbitrary OpenTelemetry attribute maps are zlib-deflated into `attrs_deflate`.
+1. **Hot columns indexed, cold attributes compressed.** High-cardinality filter columns (`trace_id`, `service`, `status`, `started_at_ms`, `duration_us`) live as native SQLite B-tree columns; arbitrary OpenTelemetry attribute maps are zlib-deflated into `attrs_deflate`. Spans are keyed by `(trace_id, span_id)`, since span IDs are only unique within a trace.
 2. **Trace-to-log correlation as a first-class join.** Structured logs carry an optional `trace_id` alongside FTS5-indexed `body`, jumping from an outlier span on the chart straight to matching error logs.
 3. **Zero-bloat browser instrumentation.** `@lumen-pulse/web` relies exclusively on platform `crypto.getRandomValues`, `navigator.sendBeacon`, and `fetch(..., { keepalive: true })`.
 
@@ -21,16 +21,18 @@
 Instrumented Services & Browsers               lumen-pulse Binary (Rust + Hyper + SQLite WAL)
 ┌─────────────────────────────────┐           ┌──────────────────────────────────────────────┐
 │ OTel SDK traces (/v1/traces)    │──────────▶│ Ingest Router (/v1/traces, /logs, /rum)      │
-│ OTel SDK logs (/v1/logs)        │──────────▶│ lumen-pulse-otlp (Protobuf/JSON, gzip)       │
-│ @lumen-pulse/web (/v1/rum)      │──────────▶│ PulseStore (SQLite WAL + FTS5 + Deflate)     │
-└─────────────────────────────────┘           │ lumen-pulse-query (DSL -> Bound SqlParams)   │
+│ OTel SDK logs (/v1/logs)        │──────────▶│ lumen-pulse-otlp (Protobuf/JSON, gzip/zstd)  │
+│ @lumen-pulse/web (/v1/rum)      │──────────▶│ TailHub (in-memory DSL match, before disk)   │
+└─────────────────────────────────┘           │ PulseStore (SQLite WAL + FTS5 + Deflate)     │
+                                              │ lumen-pulse-query (DSL -> Bound SqlParams)   │
                                               └──────────────────────┬───────────────────────┘
-                                                                     │ /api/spans, /logs, /traces, /rollups
+                                                                     │ /api/spans, /logs, /traces, /rollups, /tail (SSE)
                                                                      ▼
                                               ┌──────────────────────────────────────────────┐
                                               │ Micro-APM Console (React 19 + Vite)          │
                                               │ - @lumen-ticks/core 10s p50/p95/max charts   │
                                               │ - trace waterfall + correlated FTS5 logs     │
+                                              │ - EventSource live tail                      │
                                               └──────────────────────────────────────────────┘
 ```
 
@@ -47,17 +49,20 @@ predicate  := "service:" token
 stage      := "limit" uint_1_to_10000
 ```
 
-- On `spans`, `bare_word` / `quoted_phrase` binds parameterized `name LIKE ?N`.
+- On `spans`, `bare_word` / `quoted_phrase` binds parameterized `name LIKE ?N ESCAPE '\'` (ASCII case-insensitive substring; `%`, `_`, `\` in the term are literals), and `duration:` compares `duration_us` against the threshold in microseconds.
 - On `logs`, text terms compile into an FTS5 phrase conjunction (`l.id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?N)`).
+- Span-only predicates (`status:`, `duration:`) do not constrain logs and `level:` does not constrain spans.
+- `ParsedQuery::matches_span` and `matches_log_fields` evaluate the same predicates in memory for the live tail (§9). Text terms become FTS5 phrases through `ParsedQuery::log_phrases`, tokenized by SQLite itself (`lumen_pulse_storage::FtsTokenizer` reads a rolled-back scratch FTS5 row back through `fts5vocab`), so case folding, diacritic removal, and Unicode categories are exactly those of `logs_fts`. Differential tests run both paths over Unicode edge cases (`Dvořák`, `İstanbul`, final sigma, combining marks, private-use characters) and require the same rows.
 
 ## 5. Measurement gates
 
-| Gate                      | Workload                                           | Target                         | Enforced by                                   |
-| ------------------------- | -------------------------------------------------- | ------------------------------ | --------------------------------------------- |
-| Batch span ingestion      | 5,000 spans per transaction on local NVMe          | Throughput >= 50,000 spans/sec | `mise run bench` (CI job `Performance gates`) |
-| FTS5 + service log filter | 1,000,000 stored log rows, selective 2-word phrase | Query p95 <= 8 ms              | `mise run bench` (CI job `Performance gates`) |
-| Idle memory footprint     | `lumen-pulse serve` with warm WAL connection       | RSS <= 25 MB                   | `mise run bench` (CI job `Performance gates`) |
-| Browser SDK size          | `@lumen-pulse/web` production bundle               | <= 3 KB gzip                   | `packages/web/test/size.test.ts` (`check:js`) |
+| Gate                      | Workload                                                                                                           | Target                                         | Enforced by                                   |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------- | --------------------------------------------- |
+| Batch span ingestion      | 5,000 spans per transaction on local NVMe                                                                          | Throughput >= 50,000 spans/sec                 | `mise run bench` (CI job `Performance gates`) |
+| FTS5 + service log filter | 1,000,000 stored log rows, selective 2-word phrase                                                                 | Query p95 <= 8 ms                              | `mise run bench` (CI job `Performance gates`) |
+| Live tail latency         | 2,000 events/sec (spans + logs) with one `/api/tail` subscriber (service filter + FTS5 text term), file-backed WAL | Ingest-to-stream p99 <= 25 ms, nothing dropped | `mise run bench` (CI job `Performance gates`) |
+| Idle memory footprint     | `lumen-pulse serve` with warm WAL connection                                                                       | RSS <= 25 MB                                   | `mise run bench` (CI job `Performance gates`) |
+| Browser SDK size          | `@lumen-pulse/web` production bundle                                                                               | <= 3 KB gzip                                   | `packages/web/test/size.test.ts` (`check:js`) |
 
 `lumen-pulse bench` runs each server gate against a fresh temporary database from a release build and exits non-zero on any miss. Attribute blobs reuse one zlib `Compress` state per store: allocating a deflate window per span was the dominant ingestion cost.
 
@@ -65,23 +70,42 @@ stage      := "limit" uint_1_to_10000
 
 `lumen-pulse-otlp` declares the subset of `opentelemetry-proto` v1 messages the server reads with `prost` derives (no `protoc` or build script). Unread fields (trace state, flags, dropped counts, schema URLs) are omitted: Protobuf skips unknown tags and serde skips unknown JSON keys. Field tags are checked against fixtures encoded by the official `opentelemetry-proto` runtime (`crates/lumen-pulse-otlp/tests/fixtures/generate.py`).
 
-| Concern           | Behavior                                                                                                                                                               |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Content types     | `application/x-protobuf` (also `application/protobuf`) and `application/json`; anything else is `415`. A JSON array body is the native `SpanRecord`/`LogRecord` format |
-| Content encodings | `gzip`, `deflate`, `identity`; others (e.g. `zstd`) are `415`. Bodies are capped at 16 MiB on the wire and 64 MiB after inflation (`413`)                              |
-| OTLP/JSON         | lowerCamelCase keys (snake_case accepted), hex trace/span IDs, 64-bit integers as numbers or strings, enums as integers or names, base64 `bytesValue`                  |
-| Responses         | `200` with `ExportTrace/LogsServiceResponse` in the request's encoding; errors are `google.rpc.Status` with `400`, `413`, `415`, or `500`                              |
-| Span mapping      | `service.name` resource attribute → `service`; `STATUS_CODE_ERROR` → `status:error`, otherwise `ok`; nanosecond times → epoch ms, exact duration in `otel.duration_ns` |
-| Metadata          | Span/log attributes stay top-level; `otel.resource`, `otel.scope.*`, `otel.span.kind`, `otel.events`, `otel.links`, `otel.span_id` hold OTLP metadata                  |
-| Invalid spans     | Spans without a non-zero 16-byte trace ID and 8-byte span ID are dropped and counted in `partialSuccess.rejectedSpans`                                                 |
-| Log mapping       | `timeUnixNano`, else `observedTimeUnixNano`, else receive time; `severityText`, else the `severityNumber` range name; non-string bodies stored as JSON text            |
-| Browser exporters | `/v1/*` answers CORS preflights with `Access-Control-Allow-Origin: *`; `/api/*` stays same-origin                                                                      |
+| Concern           | Behavior                                                                                                                                                                                                                             |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Content types     | `application/x-protobuf` (also `application/protobuf`) and `application/json`; anything else is `415`. A JSON array body is the native `SpanRecord`/`LogRecord` format                                                               |
+| Content encodings | `gzip`, `zstd` (pure-Rust `ruzstd`; concatenated frames; frame windows above max(decoded limit, 8 MiB) refused), `deflate`, `identity`; others are `415`. Bodies are capped at 16 MiB on the wire and 64 MiB after inflation (`413`) |
+| OTLP/JSON         | lowerCamelCase keys (snake_case accepted), hex trace/span IDs, 64-bit integers as numbers or strings, enums as integers or names, base64 `bytesValue`                                                                                |
+| Responses         | `200` with `ExportTrace/LogsServiceResponse` in the request's encoding; errors are `google.rpc.Status` with `400`, `413`, `415`, or `500`                                                                                            |
+| Span mapping      | `service.name` resource attribute → `service`; `STATUS_CODE_ERROR` → `status:error`, otherwise `ok`; start → epoch ms; duration → fractional ms with µs precision (exact nanoseconds in `otel.duration_ns`)                          |
+| Metadata          | Span/log attributes stay top-level; `otel.resource`, `otel.scope.*`, `otel.span.kind`, `otel.events`, `otel.links`, `otel.span_id` hold OTLP metadata                                                                                |
+| Invalid spans     | Spans without a non-zero 16-byte trace ID and 8-byte span ID are dropped and counted in `partialSuccess.rejectedSpans`                                                                                                               |
+| Log mapping       | `timeUnixNano`, else `observedTimeUnixNano`, else receive time; `severityText`, else the `severityNumber` range name; non-string bodies stored as JSON text                                                                          |
+| Browser exporters | `/v1/*` answers CORS preflights with `Access-Control-Allow-Origin: *`; `/api/*` stays same-origin                                                                                                                                    |
 
-Verified end to end with unmodified Node.js (`@opentelemetry/exporter-*-otlp-proto` and `-otlp-http`), Go (`otlptracehttp`, `otlploghttp`), and Rust (`opentelemetry-otlp` `http-proto`/`http-json`) exporters, with and without gzip: three-level parent/child traces and span-correlated logs round-trip through `/api/traces/{traceId}`.
+`mise run e2e:sdk` (CI job `SDK interop`) runs unmodified Node.js (`@opentelemetry/exporter-*-otlp-proto` and `-otlp-http`), Go (`otlptracehttp`, `otlploghttp`), and Rust (`opentelemetry-otlp` `http-proto`/`http-json`, plus `zstd`) exporters from [`e2e/sdk`](../e2e/sdk) against a real server, with and without compression. Each must round-trip a three-level parent/child trace and its span-correlated logs through `/api/traces/{traceId}`, the DSL search endpoints, and a `/api/tail` subscription opened before the export.
 
 ## 7. Query API and retention
 
-- `GET /api/spans?q=` and `GET /api/logs?q=` compile the pipe-filter DSL (§4); `GET /api/traces/{traceId}` returns spans ordered by start time plus logs sharing the `trace_id` (indexed on both tables).
+- `GET /api/spans?q=` and `GET /api/logs?q=` compile the pipe-filter DSL (§4); `GET /api/traces/{traceId}` returns spans ordered by start time (served by the `(trace_id, span_id)` primary key) plus logs sharing the `trace_id` (partial index).
+- Span `durationMs` and rollup `p50Ms`/`p95Ms`/`maxMs` are fractional milliseconds stored as whole microseconds (`duration_us`), so sub-millisecond spans keep their value.
 - `GET /api/rollups` buckets per service; `combined=true` merges every service into one exact series so each bucket start is unique, as `@lumen-ticks/core` requires strictly increasing times. Percentiles use the nearest-rank method.
 - All responses are camelCase JSON, matching `@lumen-pulse/web` types. SQLite work runs on Tokio's blocking pool so requests never stall the async workers.
 - `serve --retention-hours N` (default 72, `0` disables) prunes spans, logs, FTS5 index entries (via the external-content `'delete'` command), and RUM beacons older than `N` hours every `--prune-interval-secs`.
+
+## 8. Schema versioning
+
+`PRAGMA user_version` records the schema (`SCHEMA_VERSION = 2`). Opening a version-0 database that still has the original layout (spans keyed by `span_id` alone, whole-millisecond `duration_ms`) rebuilds `spans` in one transaction under the `(trace_id, span_id)` key with `duration_us = duration_ms * 1000`; logs, the FTS5 index, and RUM beacons are untouched. A database from a newer release is refused rather than modified.
+
+## 9. Live tail (`GET /api/tail`)
+
+```text
+POST /v1/* ─▶ decode ─▶ PulseStore write (WAL commit) ─▶ TailHub.publish ─▶ per-subscriber queue ─▶ SSE body
+                                                         (ParsedQuery::matches_*,   (≤ 1,024 frames,
+                                                          FTS5 tokenizer)            32 MiB in total)
+```
+
+- `GET /api/tail?q=<dsl>&kind=all|spans|logs` streams `text/event-stream`: `event: span` / `event: log` frames carry the `/api/spans` / `/api/logs` JSON record on one `data:` line. `| limit` does not apply to a stream. An invalid query or `kind` is `400` before the stream opens.
+- A batch is published right after its WAL transaction commits (outside the store lock), so a tail shows exactly what the query API returns: a failed write, or an exporter retrying it, never surfaces or repeats records. Predicates run on the ingest thread; only matching records are kept, each serialized once and shared by every subscriber that wants it. Without subscribers publishing is a no-op, and log bodies are tokenized only for queries with text terms.
+- Memory is bounded on every path: each subscriber queues at most 1,024 frames, all queues together at most 32 MiB, and a record whose frame exceeds 1 MiB is not streamed. Records that do not fit are counted and reported before the subscriber's next record as `event: lagged` with `{"dropped": n}`; ingestion never waits for a client. A client whose queue stays full for 30 s (it stopped reading) is disconnected and its slot freed. At most 64 streams are open (`503` with `Retry-After` beyond that); `/api/stats` reports `tailSubscribers`.
+- `: keepalive` comments every 15 s keep proxies from closing idle streams; `retry: 2000` sets `EventSource` reconnection; `X-Accel-Buffering: no` disables reverse-proxy buffering; sockets use `TCP_NODELAY`. Shutdown completes every open stream.
+- The console batches frames into one React update per animation frame, so a 2,000 events/sec stream renders at display rate and keeps the newest 200 records.

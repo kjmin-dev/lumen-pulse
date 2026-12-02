@@ -1,88 +1,48 @@
-import { createChart } from '@lumen-ticks/core';
-import { type LatencyRollupBucket, parseFilterDsl, rollupsToLumenTicks } from '@lumen-pulse/web';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { parseFilterDsl } from '@lumen-pulse/web';
+import { useMemo, useState } from 'react';
+import { fetchLogs, fetchRollups, fetchSpans, fetchStats } from './api.js';
+import { RollupChart } from './RollupChart.js';
+import { TraceWaterfall } from './TraceWaterfall.js';
+import { useDebounced, useResource, useTicker } from './useResource.js';
+import { formatDuration, keyed, logKey, severityClass } from './waterfall.js';
 
-interface DemoSpan {
-  readonly spanId: string;
-  readonly traceId: string;
-  readonly service: string;
-  readonly name: string;
-  readonly status: 'ok' | 'error';
-  readonly durationMs: number;
-  readonly logLine: string;
+const WINDOWS = [
+  { label: '5m', ms: 5 * 60_000 },
+  { label: '15m', ms: 15 * 60_000 },
+  { label: '1h', ms: 60 * 60_000 },
+  { label: '6h', ms: 6 * 60 * 60_000 },
+  { label: '24h', ms: 24 * 60 * 60_000 },
+] as const;
+
+const REFRESH_MS = 10_000;
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+function formatTime(ms: number): string {
+  return timeFormat.format(new Date(ms));
 }
 
-const ROLLUPS: readonly LatencyRollupBucket[] = Array.from({ length: 18 }, (_, i) => ({
-  bucketStartMs: 1_764_590_000_000 + i * 10_000,
-  service: 'checkout',
-  totalCount: 120 + i * 5,
-  errorCount: i === 12 ? 9 : 1,
-  p50Ms: 28 + (i % 4) * 5,
-  p95Ms: i === 12 ? 412 : 95 + (i % 5) * 18,
-  maxMs: i === 12 ? 640 : 180,
-}));
-
-const SPANS: readonly DemoSpan[] = [
-  {
-    spanId: '00f067aa0ba902b7',
-    traceId: '4bf92f3577b34da6',
-    service: 'checkout',
-    name: 'POST /api/orders',
-    status: 'error',
-    durationMs: 412,
-    logLine: 'payment gateway deadline exceeded after 400ms',
-  },
-  {
-    spanId: '22c917aa0ba90112',
-    traceId: '8ac12f3577b34da9',
-    service: 'checkout',
-    name: 'POST /api/coupons/verify',
-    status: 'ok',
-    durationMs: 44,
-    logLine: 'coupon percentage applied',
-  },
-  {
-    spanId: '77a012aa0ba90991',
-    traceId: '9ff00f3577b34db1',
-    service: 'catalog',
-    name: 'GET /api/inventory',
-    status: 'ok',
-    durationMs: 19,
-    logLine: 'sqlite wal cache hit',
-  },
-];
-
 export function App() {
-  const [dsl, setDsl] = useState('service:checkout duration:>30ms');
-  const chartRef = useRef<HTMLDivElement | null>(null);
-  const series = useMemo(() => rollupsToLumenTicks(ROLLUPS), []);
-  const filter = useMemo(() => parseFilterDsl(dsl), [dsl]);
+  const [dsl, setDsl] = useState('service:checkout status:error');
+  const [windowMs, setWindowMs] = useState<number>(WINDOWS[1].ms);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [selectedTrace, setSelectedTrace] = useState<string | null>(null);
 
-  const filteredSpans = useMemo(
-    () =>
-      SPANS.filter((span) => {
-        if (filter.service && span.service !== filter.service) return false;
-        if (filter.status && span.status !== filter.status) return false;
-        if (filter.minDurationMs !== null && span.durationMs <= filter.minDurationMs) return false;
-        if (filter.text && !`${span.name} ${span.logLine}`.toLowerCase().includes(filter.text)) {
-          return false;
-        }
-        return true;
-      }),
-    [filter],
+  const query = useDebounced(dsl.trim(), 350);
+  const tick = useTicker(REFRESH_MS, autoRefresh);
+  // The chart is scoped by the DSL's `service:` predicate; other predicates filter the lists.
+  const service = useMemo(() => parseFilterDsl(query).service, [query]);
+
+  const stats = useResource(`stats|${tick}`, fetchStats);
+  const rollups = useResource(`rollups|${service ?? '*'}|${windowMs}|${tick}`, (signal) =>
+    fetchRollups(service, Date.now() - windowMs, signal),
   );
-
-  useEffect(() => {
-    const el = chartRef.current;
-    if (!el) return undefined;
-    const chart = createChart(el, { worker: false, theme: 'dark', height: 210 });
-    const p95 = chart.addSeries('line');
-    p95.setData([...series.p95Series]);
-    chart.timeScale().fitContent();
-    return () => {
-      chart.destroy();
-    };
-  }, [series]);
+  const spans = useResource(`spans|${query}|${tick}`, (signal) => fetchSpans(query, signal));
+  const logs = useResource(`logs|${query}|${tick}`, (signal) => fetchLogs(query, signal));
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 p-6">
@@ -94,54 +54,147 @@ export function App() {
           <h1 className="text-2xl font-semibold tracking-tight">
             Traces, FTS5 Logs &amp; Web Vitals
           </h1>
-          <span className="font-mono text-xs text-zinc-400">SQLite WAL · &lt;20 MB binary</span>
+          <span className="font-mono text-xs text-zinc-400">
+            {stats.data
+              ? `${stats.data.spans.toLocaleString()} spans · ${stats.data.logs.toLocaleString()} logs · ${stats.data.rumEvents.toLocaleString()} RUM beacons`
+              : (stats.error ?? 'connecting…')}
+          </span>
         </div>
-        <input
-          type="text"
-          value={dsl}
-          onChange={(e) => setDsl(e.target.value)}
-          placeholder='service:checkout status:error duration:>150ms "deadline"'
-          className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:border-violet-500 focus:outline-none"
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            aria-label="Pipe-filter query"
+            value={dsl}
+            onChange={(e) => setDsl(e.target.value)}
+            placeholder='service:checkout status:error duration:>150ms "deadline" | limit 50'
+            spellCheck={false}
+            className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:border-violet-500 focus:outline-none"
+          />
+          <select
+            aria-label="Chart time window"
+            value={windowMs}
+            onChange={(e) => setWindowMs(Number(e.target.value))}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-2 font-mono text-sm text-zinc-200"
+          >
+            {WINDOWS.map((w) => (
+              <option key={w.label} value={w.ms}>
+                last {w.label}
+              </option>
+            ))}
+          </select>
+          <label className="flex items-center gap-1.5 font-mono text-xs text-zinc-400">
+            <input
+              type="checkbox"
+              checked={autoRefresh}
+              onChange={(e) => setAutoRefresh(e.target.checked)}
+            />
+            auto-refresh {REFRESH_MS / 1000}s
+          </label>
+        </div>
+        <p className="font-mono text-[11px] text-zinc-500">
+          Spans match <code>service:</code> <code>status:</code> <code>duration:</code> and name
+          text; logs match <code>service:</code> <code>level:</code> and FTS5 phrases.
+        </p>
       </header>
 
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-        <h2 className="mb-2 text-sm font-medium text-zinc-300">
-          10s Rollup p95 Latency (ms · @lumen-ticks/core)
+        <h2 className="mb-2 flex items-center justify-between text-sm font-medium text-zinc-300">
+          <span>
+            10s rollup latency{' '}
+            <span className="font-mono text-xs text-zinc-500">
+              {service ?? 'all services'} · <span className="text-sky-400">p50</span> ·{' '}
+              <span className="text-violet-400">p95</span>
+            </span>
+          </span>
+          {rollups.error && <span className="text-xs text-rose-400">{rollups.error}</span>}
         </h2>
-        <div ref={chartRef} className="w-full overflow-hidden rounded-lg" />
+        <RollupChart buckets={rollups.data ?? []} />
+        {rollups.data?.length === 0 && (
+          <p className="mt-2 text-xs text-zinc-500">
+            No spans in this window. Point an OTLP exporter at <code>http://127.0.0.1:4318</code> or
+            run <code>lumen-pulse seed</code>.
+          </p>
+        )}
       </section>
 
-      <section className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-        <h2 className="text-sm font-medium text-zinc-300">
-          Matched Spans &amp; Correlated FTS5 Logs ({filteredSpans.length})
-        </h2>
-        {filteredSpans.map((span) => (
-          <div
-            key={span.spanId}
-            className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-4 py-3 text-sm"
-          >
-            <div className="flex items-center justify-between">
-              <div>
-                <span className="mr-2 rounded bg-zinc-800 px-2 py-0.5 font-mono text-xs text-zinc-300">
-                  {span.service}
+      {selectedTrace && (
+        <TraceWaterfall
+          key={selectedTrace}
+          traceId={selectedTrace}
+          onClose={() => setSelectedTrace(null)}
+        />
+      )}
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <section className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <h2 className="text-sm font-medium text-zinc-300">
+            Matched spans ({spans.data?.length ?? 0})
+          </h2>
+          {spans.error && <p className="text-xs text-rose-400">{spans.error}</p>}
+          {spans.data?.map((span) => (
+            <button
+              type="button"
+              key={span.spanId}
+              onClick={() => setSelectedTrace(span.traceId)}
+              className={`block w-full rounded-lg border px-3 py-2 text-left text-sm hover:border-violet-600 ${
+                selectedTrace === span.traceId
+                  ? 'border-violet-700 bg-violet-950/30'
+                  : 'border-zinc-800 bg-zinc-950/70'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 truncate">
+                  <span className="mr-2 rounded bg-zinc-800 px-2 py-0.5 font-mono text-xs text-zinc-300">
+                    {span.service}
+                  </span>
+                  <span className="font-medium text-zinc-100">{span.name}</span>
+                </div>
+                <span
+                  className={`shrink-0 font-mono text-xs ${
+                    span.status === 'error' ? 'text-rose-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {span.status.toUpperCase()} · {formatDuration(span.durationMs)}
                 </span>
-                <span className="font-medium text-zinc-100">{span.name}</span>
               </div>
-              <span
-                className={`font-mono text-xs ${
-                  span.status === 'error' ? 'text-rose-400' : 'text-emerald-400'
-                }`}
-              >
-                {span.status.toUpperCase()} · {span.durationMs} ms
-              </span>
+              <p className="mt-1 truncate font-mono text-xs text-zinc-500">
+                {formatTime(span.startedAtMs)} · trace={span.traceId}
+              </p>
+            </button>
+          ))}
+        </section>
+
+        <section className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <h2 className="text-sm font-medium text-zinc-300">
+            Matched FTS5 logs ({logs.data?.length ?? 0})
+          </h2>
+          {logs.error && <p className="text-xs text-rose-400">{logs.error}</p>}
+          {keyed(logs.data ?? [], logKey).map(([key, log]) => (
+            <div
+              key={key}
+              className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 font-mono text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span>
+                  <span className="text-zinc-500">{formatTime(log.timestampMs)}</span>{' '}
+                  <span className={severityClass(log.severity)}>{log.severity}</span>{' '}
+                  <span className="text-zinc-400">{log.service}</span>
+                </span>
+                {log.traceId && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTrace(log.traceId)}
+                    className="shrink-0 text-violet-400 hover:text-violet-300"
+                  >
+                    trace →
+                  </button>
+                )}
+              </div>
+              <p className="mt-1 break-words text-zinc-200">{log.body}</p>
             </div>
-            <p className="mt-1 font-mono text-xs text-zinc-400">
-              trace={span.traceId} · {span.logLine}
-            </p>
-          </div>
-        ))}
-      </section>
+          ))}
+        </section>
+      </div>
     </div>
   );
 }

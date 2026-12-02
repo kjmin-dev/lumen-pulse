@@ -4,6 +4,7 @@ min_version = "2026.10.0"
 node = "26.13.1"
 pnpm = "12.19.0"
 rust = { version = "1.100.0", components = "rustfmt,clippy" }
+go = "1.27.2"
 actionlint = "1.7.12"
 shellcheck = "0.11.0"
 
@@ -16,6 +17,7 @@ sources = [
   "pnpm-workspace.yaml",
   "packages/*/package.json",
   "apps/*/package.json",
+  "e2e/sdk/node/package.json",
 ]
 outputs = { auto = true }
 
@@ -54,6 +56,14 @@ run = [
 [tasks.bench]
 description = "Measure docs/design.md server performance gates on a release build (fails if any gate is missed)"
 run = "cargo run --release --locked -p lumen-pulse -- bench"
+
+[tasks."e2e:sdk"]
+description = "Export traces and logs with the official Node.js, Go, and Rust OTel SDKs to a real server and verify storage, query API, and live tail"
+depends = ["install"]
+run = [
+  "cargo build --release --locked -p lumen-pulse",
+  "pnpm --filter @lumen-pulse/sdk-e2e run e2e",
+]
 
 [tasks.check]
 description = "Run every check enforced in CI"

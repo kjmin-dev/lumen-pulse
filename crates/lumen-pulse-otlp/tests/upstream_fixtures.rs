@@ -26,7 +26,7 @@ fn upstream_encoded_traces_decode_field_for_field() {
     assert_eq!(root.name, "POST /api/orders");
     assert_eq!(root.status, "error");
     assert_eq!(root.started_at_ms, T0_MS);
-    assert_eq!(root.duration_ms, 412);
+    assert!((root.duration_ms - 412.0).abs() < f64::EPSILON);
 
     let attrs = &root.attributes;
     assert_eq!(attrs["http.response.status_code"], 504);
@@ -65,7 +65,10 @@ fn upstream_encoded_traces_decode_field_for_field() {
     assert_eq!(child.parent_span_id.as_deref(), Some("eee19b7ec3c1b174"));
     assert_eq!(child.status, "ok");
     assert_eq!(child.started_at_ms, T0_MS + 5);
-    assert_eq!(child.duration_ms, 40);
+    assert!(
+        (child.duration_ms - 40.5).abs() < f64::EPSILON,
+        "µs precision"
+    );
     assert_eq!(child.attributes["otel.duration_ns"], 40_500_000);
     assert_eq!(child.attributes["otel.span.kind"], "client");
 }

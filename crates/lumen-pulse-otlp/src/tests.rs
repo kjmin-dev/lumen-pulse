@@ -98,7 +98,7 @@ fn protobuf_traces_decode_into_parent_child_records() {
     assert_eq!(root.service, "checkout");
     assert_eq!(root.status, "error");
     assert_eq!(root.started_at_ms, 1_544_712_660_000);
-    assert_eq!(root.duration_ms, 1_250);
+    assert!((root.duration_ms - 1_250.0).abs() < f64::EPSILON);
     assert_eq!(root.attributes["http.status_code"], 504);
     assert_eq!(root.attributes["retry"], true);
     assert_eq!(root.attributes["ratio"], 0.5);
@@ -114,7 +114,10 @@ fn protobuf_traces_decode_into_parent_child_records() {
     let child = &batch.spans[1];
     assert_eq!(child.parent_span_id.as_deref(), Some("eee19b7ec3c1b174"));
     assert_eq!(child.status, "ok");
-    assert_eq!(child.duration_ms, 0, "sub-millisecond spans floor to 0 ms");
+    assert!(
+        (child.duration_ms - 0.4).abs() < f64::EPSILON,
+        "sub-millisecond spans keep microsecond precision"
+    );
     assert_eq!(child.attributes["otel.duration_ns"], 400_000);
     assert_eq!(child.attributes["otel.span.kind"], "client");
 }
@@ -163,7 +166,7 @@ fn otlp_json_traces_follow_the_spec_mapping() {
     assert_eq!(span.parent_span_id.as_deref(), Some("eee19b7ec3c1b173"));
     assert_eq!(span.service, "my.service");
     assert_eq!(span.status, "error");
-    assert_eq!(span.duration_ms, 1_000);
+    assert!((span.duration_ms - 1_000.0).abs() < f64::EPSILON);
     assert_eq!(span.attributes["count"], 42);
     assert_eq!(span.attributes["list"], json!([1, "a"]));
     assert_eq!(span.attributes["map"], json!({"k": false}));
@@ -207,7 +210,8 @@ fn json_accepts_snake_case_keys_enum_names_and_nulls() {
     let span = &batch.spans[0];
     assert_eq!(span.service, UNKNOWN_SERVICE);
     assert_eq!(span.parent_span_id, None);
-    assert_eq!((span.started_at_ms, span.duration_ms), (2, 3));
+    assert_eq!(span.started_at_ms, 2);
+    assert!((span.duration_ms - 3.0).abs() < f64::EPSILON);
     assert_eq!(span.attributes["otel.span.kind"], "consumer");
     assert_eq!(span.status, "ok");
 }
@@ -451,6 +455,57 @@ fn decompression_supports_gzip_deflate_and_enforces_limits() {
     assert!(matches!(err, OtlpError::Decompress { .. }));
     let err = decompress(&raw, Some("br"), 1 << 20).expect_err("brotli");
     assert_eq!(err.rpc_code(), RPC_UNIMPLEMENTED);
+}
+
+#[test]
+fn zstd_bodies_decode_with_the_same_limits() {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    let raw = br#"{"resourceSpans":[]}"#.repeat(64);
+    let frame = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+    assert_eq!(&frame[..4], &[0x28, 0xB5, 0x2F, 0xFD], "zstd magic");
+    let decoded = decompress(&frame, Some("zstd"), 1 << 20).expect("zstd");
+    assert_eq!(decoded.as_ref(), raw.as_slice());
+
+    // Concatenated frames decode to the concatenation of their contents.
+    let mut two = frame.clone();
+    two.extend_from_slice(&compress_to_vec(&b"tail"[..], CompressionLevel::Fastest));
+    let decoded = decompress(&two, Some("ZSTD"), 1 << 20).expect("two frames");
+    assert_eq!(decoded.len(), raw.len() + 4);
+    assert!(decoded.ends_with(b"tail"));
+
+    // Skippable frames (e.g. metadata written by `zstd`-compatible tools) are ignored.
+    let mut skippable = vec![0x5A, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+    skippable.extend_from_slice(&frame);
+    skippable.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0]);
+    let decoded = decompress(&skippable, Some("zstd"), 1 << 20).expect("skippable");
+    assert_eq!(decoded.as_ref(), raw.as_slice());
+    let truncated_skip = [0x50, 0x2A, 0x4D, 0x18, 9, 0, 0, 0, 1];
+    assert!(decompress(&truncated_skip, Some("zstd"), 1 << 20).is_err());
+
+    let bomb = compress_to_vec(vec![0_u8; 8 << 20].as_slice(), CompressionLevel::Fastest);
+    assert!(bomb.len() < 64 << 10);
+    let err = decompress(&bomb, Some("zstd"), 1 << 20).expect_err("bomb");
+    assert!(matches!(err, OtlpError::PayloadTooLarge { limit } if limit == 1 << 20));
+    // Exactly at the limit is fine.
+    assert_eq!(
+        decompress(&frame, Some("zstd"), raw.len())
+            .expect("at limit")
+            .len(),
+        raw.len()
+    );
+
+    let err = decompress(&raw, Some("zstd"), 1 << 20).expect_err("not zstd");
+    assert!(matches!(
+        err,
+        OtlpError::Decompress {
+            encoding: "zstd",
+            ..
+        }
+    ));
+    assert_eq!(err.rpc_code(), RPC_INVALID_ARGUMENT);
+    let truncated = &frame[..frame.len() / 2];
+    assert!(decompress(truncated, Some("zstd"), 1 << 20).is_err());
 }
 
 #[test]

@@ -23,9 +23,11 @@ percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+# `io-util` drives the `bench` live-tail load generator.
+tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 flate2.workspace = true
 prost.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+ruzstd.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

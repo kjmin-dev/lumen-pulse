@@ -13,6 +13,7 @@ use crate::proto::{
 pub const UNKNOWN_SERVICE: &str = "unknown_service";
 
 const NANOS_PER_MILLI: u64 = 1_000_000;
+const NANOS_PER_MICRO: u64 = 1_000;
 
 /// Spans accepted from one export request, plus how many were rejected and why.
 #[derive(Debug, Default, PartialEq)]
@@ -172,7 +173,8 @@ fn span_record(
     let duration_ns = span
         .end_time_unix_nano
         .saturating_sub(span.start_time_unix_nano);
-    let duration_ms = u32::try_from(duration_ns / NANOS_PER_MILLI).unwrap_or(u32::MAX);
+    // Stored with microsecond precision (`otel.duration_ns` keeps the exact value).
+    let duration_ms = lumen_pulse_storage::us_to_ms(duration_ns / NANOS_PER_MICRO);
     let status = span.status.unwrap_or_default();
 
     let mut attributes = attributes_to_json(&span.attributes);

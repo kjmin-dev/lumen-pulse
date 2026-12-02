@@ -123,7 +123,7 @@ pub fn seed_demo_data(store: &mut PulseStore, now_ms: i64) -> Result<SeedSummary
                 name: (*name).to_owned(),
                 status: if child_error { "error" } else { "ok" }.to_owned(),
                 started_at_ms: cursor_ms,
-                duration_ms: child_ms as u32,
+                duration_ms: child_ms as f64,
                 attributes: json!({ "otel.span.kind": "client" }),
             });
             cursor_ms += child_ms as i64 + rng.below(3) as i64;
@@ -141,7 +141,7 @@ pub fn seed_demo_data(store: &mut PulseStore, now_ms: i64) -> Result<SeedSummary
             name: route.name.to_owned(),
             status: if is_error { "error" } else { "ok" }.to_owned(),
             started_at_ms,
-            duration_ms: duration_ms as u32,
+            duration_ms: duration_ms as f64,
             attributes: json!({
                 "http.response.status_code": if is_error { 504 } else { 200 },
                 "http.route": route.name.split_once(' ').map_or(route.name, |(_, r)| r),
@@ -232,7 +232,7 @@ mod tests {
         assert!(
             slow_errors
                 .iter()
-                .all(|s| s.status == "error" && s.duration_ms > 200)
+                .all(|s| s.status == "error" && s.duration_ms > 200.0)
         );
 
         // Every error root has a correlated ERROR log reachable through its trace.

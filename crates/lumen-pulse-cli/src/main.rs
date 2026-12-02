@@ -1,16 +1,15 @@
-use std::convert::Infallible;
+mod bench;
+mod seed;
+mod server;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use lumen_pulse_storage::{LogRecord, PulseStore, RumBeacon, SpanRecord, StorageError};
-use serde_json::json;
+use lumen_pulse_storage::PulseStore;
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -26,247 +25,154 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Seed a SQLite WAL database with synthetic spans, FTS5 logs, and Web Vitals beacons.
+    /// Seed a SQLite WAL database with 15 minutes of synthetic traces, FTS5 logs, and Web Vitals.
     Seed {
         /// Path to the SQLite database file.
         db: PathBuf,
     },
-    /// Execute a pipe-filter DSL query against stored spans.
+    /// Execute a pipe-filter DSL query against stored spans (or logs with `--logs`).
     Query {
         /// Path to the SQLite database file.
         db: PathBuf,
         /// Pipe-filter query expression (e.g. `service:checkout status:error duration:>100ms`).
         dsl: String,
+        /// Search logs (FTS5 for text terms) instead of spans.
+        #[arg(long)]
+        logs: bool,
     },
-    /// Serve OTLP JSON ingestion (`/v1/traces`, `/v1/logs`, `/v1/rum`) and query APIs.
+    /// Serve OTLP/HTTP ingestion (`/v1/traces`, `/v1/logs`: Protobuf or JSON, gzip), RUM
+    /// beacons (`/v1/rum`), and the console query API (`/api/*`).
     Serve {
         /// Path to the SQLite database file (`:memory:` for ephemeral mode).
         #[arg(long, default_value = "lumen-pulse.db")]
         db: PathBuf,
-        /// HTTP listen address.
+        /// HTTP listen address (port 0 picks a free port).
         #[arg(long, default_value = "127.0.0.1:4318")]
         listen: SocketAddr,
+        /// Delete spans, logs, and RUM beacons older than this many hours (0 keeps everything).
+        #[arg(long, default_value_t = 72)]
+        retention_hours: u64,
+        /// Seconds between retention passes.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        prune_interval_secs: u64,
+    },
+    /// Measure the `docs/design.md` performance gates; exits non-zero if any gate fails.
+    Bench {
+        /// Number of 5,000-span ingestion transactions to time.
+        #[arg(long, default_value_t = 20)]
+        span_batches: usize,
+        /// Log rows to load before timing FTS5 + service queries.
+        #[arg(long, default_value_t = 1_000_000)]
+        log_rows: usize,
+        /// FTS5 + service queries to time.
+        #[arg(long, default_value_t = 400)]
+        fts_queries: usize,
+        /// Skip the idle-RSS gate (which spawns `lumen-pulse serve`).
+        #[arg(long)]
+        skip_rss: bool,
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("lumen-pulse: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Command::Seed { db } => {
             let mut store = PulseStore::open(&db)?;
-            seed_demo_data(&mut store)?;
-            println!("Seeded telemetry database at {}", db.display());
+            let summary = seed::seed_demo_data(&mut store, server::now_ms())?;
+            println!(
+                "Seeded {} spans, {} logs, and {} RUM beacons into {}",
+                summary.spans,
+                summary.logs,
+                summary.rum_events,
+                db.display()
+            );
         }
-        Command::Query { db, dsl } => {
+        Command::Query { db, dsl, logs } => {
             let store = PulseStore::open(&db)?;
-            let spans = store.query_spans(&dsl)?;
-            println!("{}", serde_json::to_string_pretty(&spans)?);
+            let out = if logs {
+                serde_json::to_string_pretty(&store.query_logs_dsl(&dsl)?)?
+            } else {
+                serde_json::to_string_pretty(&store.query_spans(&dsl)?)?
+            };
+            println!("{out}");
         }
-        Command::Serve { db, listen } => {
+        Command::Serve {
+            db,
+            listen,
+            retention_hours,
+            prune_interval_secs,
+        } => {
             let store = if db.as_os_str() == ":memory:" {
                 PulseStore::open_in_memory()?
             } else {
                 PulseStore::open(&db)?
             };
-            let shared = Arc::new(Mutex::new(store));
-            let listener = TcpListener::bind(listen).await?;
-            println!("lumen-pulse listening on http://{listen}");
-            loop {
-                let (stream, _) = listener.accept().await?;
-                let state = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req| {
-                        let state = Arc::clone(&state);
-                        async move { handle_http(req, state).await }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, svc)
-                        .await;
-                });
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(8)
+                .enable_all()
+                .build()?;
+            runtime.block_on(serve(
+                store,
+                listen,
+                retention_hours,
+                Duration::from_secs(prune_interval_secs),
+            ))?;
+        }
+        Command::Bench {
+            span_batches,
+            log_rows,
+            fts_queries,
+            skip_rss,
+        } => {
+            if cfg!(debug_assertions) {
+                eprintln!(
+                    "warning: debug build; run `cargo run --release -p lumen-pulse -- bench` for meaningful numbers"
+                );
+            }
+            let passed = bench::run(&bench::BenchOptions {
+                span_batches: span_batches.max(1),
+                log_rows: log_rows.max(1),
+                fts_queries: fts_queries.max(1),
+                measure_rss: !skip_rss,
+            })?;
+            if !passed {
+                return Ok(ExitCode::FAILURE);
             }
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-async fn handle_http(
-    req: Request<Incoming>,
-    state: Arc<Mutex<PulseStore>>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let query_str = req.uri().query().unwrap_or("").to_owned();
-
-    if method == Method::GET && path == "/healthz" {
-        return Ok(json_reply(StatusCode::OK, &json!({"ok": true})));
-    }
-    if method == Method::GET && path == "/api/rollups" {
-        let Ok(store) = state.lock() else {
-            return Ok(json_reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({"error": "lock"}),
-            ));
-        };
-        return match store.compute_latency_rollups(None) {
-            Ok(rollups) => Ok(json_reply(StatusCode::OK, &json!({ "buckets": rollups }))),
-            Err(err) => Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": err.to_string() }),
-            )),
-        };
-    }
-    if method == Method::GET && path == "/api/spans" {
-        let dsl = query_str.strip_prefix("q=").unwrap_or("");
-        let Ok(store) = state.lock() else {
-            return Ok(json_reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({"error": "lock"}),
-            ));
-        };
-        return match store.query_spans(dsl) {
-            Ok(spans) => Ok(json_reply(StatusCode::OK, &json!({ "spans": spans }))),
-            Err(err) => Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": err.to_string() }),
-            )),
-        };
-    }
-
-    let body = match req.into_body().collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            return Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                &json!({"error": "bad_body"}),
-            ));
-        }
-    };
-
-    let Ok(mut store) = state.lock() else {
-        return Ok(json_reply(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({"error": "lock"}),
+async fn serve(
+    store: PulseStore,
+    listen: SocketAddr,
+    retention_hours: u64,
+    prune_every: Duration,
+) -> std::io::Result<()> {
+    let shared = Arc::new(Mutex::new(store));
+    let listener = TcpListener::bind(listen).await?;
+    // The bench harness and scripts parse this banner for the bound address.
+    println!("lumen-pulse listening on http://{}", listener.local_addr()?);
+    if retention_hours > 0 {
+        tokio::spawn(server::retention_loop(
+            Arc::clone(&shared),
+            Duration::from_secs(retention_hours.saturating_mul(3_600)),
+            prune_every,
         ));
-    };
-
-    match (method, path.as_str()) {
-        (Method::POST, "/v1/traces") => match serde_json::from_slice::<Vec<SpanRecord>>(&body) {
-            Ok(spans) => match store.ingest_spans(&spans) {
-                Ok(ingested) => Ok(json_reply(
-                    StatusCode::ACCEPTED,
-                    &json!({ "ingested": ingested }),
-                )),
-                Err(err) => Ok(json_reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": err.to_string() }),
-                )),
-            },
-            Err(err) => Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": err.to_string() }),
-            )),
-        },
-        (Method::POST, "/v1/logs") => match serde_json::from_slice::<Vec<LogRecord>>(&body) {
-            Ok(logs) => match store.ingest_logs(&logs) {
-                Ok(ingested) => Ok(json_reply(
-                    StatusCode::ACCEPTED,
-                    &json!({ "ingested": ingested }),
-                )),
-                Err(err) => Ok(json_reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": err.to_string() }),
-                )),
-            },
-            Err(err) => Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": err.to_string() }),
-            )),
-        },
-        (Method::POST, "/v1/rum") => match serde_json::from_slice::<Vec<RumBeacon>>(&body) {
-            Ok(events) => match store.ingest_rum(&events) {
-                Ok(ingested) => Ok(json_reply(
-                    StatusCode::ACCEPTED,
-                    &json!({ "ingested": ingested }),
-                )),
-                Err(err) => Ok(json_reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": err.to_string() }),
-                )),
-            },
-            Err(err) => Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": err.to_string() }),
-            )),
-        },
-        _ => Ok(json_reply(
-            StatusCode::NOT_FOUND,
-            &json!({ "error": "not_found" }),
-        )),
     }
-}
-
-fn seed_demo_data(store: &mut PulseStore) -> Result<(), StorageError> {
-    store.ingest_spans(&[
-        SpanRecord {
-            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_owned(),
-            span_id: "00f067aa0ba902b7".to_owned(),
-            parent_span_id: None,
-            service: "checkout".to_owned(),
-            name: "POST /api/orders".to_owned(),
-            status: "error".to_owned(),
-            started_at_ms: 1_764_590_000_000,
-            duration_ms: 412,
-            attributes: json!({"http.status_code": 504, "region": "ap-northeast-2"}),
-        },
-        SpanRecord {
-            trace_id: "7a119f3577b34da6a3ce929d0e0e9911".to_owned(),
-            span_id: "11f067aa0ba902c8".to_owned(),
-            parent_span_id: None,
-            service: "catalog".to_owned(),
-            name: "GET /api/items".to_owned(),
-            status: "ok".to_owned(),
-            started_at_ms: 1_764_590_002_000,
-            duration_ms: 18,
-            attributes: json!({"http.status_code": 200}),
-        },
-    ])?;
-    store.ingest_logs(&[LogRecord {
-        timestamp_ms: 1_764_590_000_390,
-        service: "checkout".to_owned(),
-        severity: "ERROR".to_owned(),
-        trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_owned()),
-        body: "payment gateway timeout after 400ms".to_owned(),
-        attributes: json!({"provider": "stripe"}),
-    }])?;
-    Ok(())
-}
-
-fn json_reply(status: StatusCode, payload: &serde_json::Value) -> Response<Full<Bytes>> {
-    let bytes = serde_json::to_vec(payload).unwrap_or_default();
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(bytes)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seed_and_dsl_query_round_trip() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("pulse.db");
-        let mut store = PulseStore::open(&db).expect("open");
-        seed_demo_data(&mut store).expect("seed");
-
-        let hits = store
-            .query_spans("service:checkout status:error duration:>200ms")
-            .expect("query");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].duration_ms, 412);
-    }
+    server::serve(listener, shared, async {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("lumen-pulse: shutting down");
+    })
+    .await
 }

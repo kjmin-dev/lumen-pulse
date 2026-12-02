@@ -1,9 +1,8 @@
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
-use flate2::Compression;
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use lumen_pulse_query::{ParsedQuery, QueryParseError, SqlParam};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, params, params_from_iter};
@@ -12,6 +11,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub const ROLLUP_BUCKET_MS: i64 = 10_000;
+/// Service name reported by [`PulseStore::compute_combined_rollups`] buckets.
+pub const ALL_SERVICES: &str = "*";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -25,39 +26,91 @@ pub enum StorageError {
     Query(#[from] QueryParseError),
 }
 
+/// A stored span. Serialized as camelCase JSON (the `/api/*` and `@lumen-pulse/web` contract);
+/// snake_case keys are still accepted on input for the native `/v1/traces` array format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpanRecord {
+    #[serde(alias = "trace_id")]
     pub trace_id: String,
+    #[serde(alias = "span_id")]
     pub span_id: String,
+    #[serde(default, alias = "parent_span_id")]
     pub parent_span_id: Option<String>,
     pub service: String,
     pub name: String,
     pub status: String,
+    #[serde(alias = "started_at_ms")]
     pub started_at_ms: i64,
+    #[serde(alias = "duration_ms")]
     pub duration_ms: u32,
+    #[serde(default = "empty_object")]
     pub attributes: Value,
 }
 
+/// A stored log record whose `body` is indexed by the `logs_fts` FTS5 table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LogRecord {
+    #[serde(alias = "timestamp_ms")]
     pub timestamp_ms: i64,
     pub service: String,
     pub severity: String,
+    #[serde(default, alias = "trace_id")]
     pub trace_id: Option<String>,
     pub body: String,
+    #[serde(default = "empty_object")]
     pub attributes: Value,
 }
 
+/// A Web Vitals / JS error beacon in the exact shape `@lumen-pulse/web` `RumCollector` sends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RumBeacon {
+    #[serde(alias = "timestamp_ms")]
     pub timestamp_ms: i64,
     pub route: String,
     pub metric: String,
     pub value: f64,
+    #[serde(default, alias = "error_message")]
     pub error_message: Option<String>,
 }
 
+/// All spans of one trace plus the logs correlated to it by `trace_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceDetail {
+    pub trace_id: String,
+    pub spans: Vec<SpanRecord>,
+    pub logs: Vec<LogRecord>,
+}
+
+/// Rows removed by one retention pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    pub spans: usize,
+    pub logs: usize,
+    pub rum_events: usize,
+}
+
+impl PruneReport {
+    pub const fn total(&self) -> usize {
+        self.spans + self.logs + self.rum_events
+    }
+}
+
+/// Upper bound on spans returned for a single trace waterfall.
+pub const MAX_TRACE_SPANS: u32 = 10_000;
+/// Upper bound on correlated logs returned with a single trace.
+pub const MAX_TRACE_LOGS: u32 = 1_000;
+
+fn empty_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LatencyRollupBucket {
     pub bucket_start_ms: i64,
     pub service: String,
@@ -70,19 +123,33 @@ pub struct LatencyRollupBucket {
 
 pub struct PulseStore {
     conn: Connection,
+    /// Reused zlib state: allocating a fresh deflate window per attribute blob dominated
+    /// ingestion cost.
+    deflate: AttrCompressor,
 }
+
+const SPAN_COLUMNS: &str = "trace_id, span_id, parent_span_id, service, name, status,
+                    started_at_ms, duration_ms, attrs_deflate";
+const LOG_COLUMNS: &str =
+    "l.timestamp_ms, l.service, l.severity, l.trace_id, l.body, l.attrs_deflate";
 
 impl PulseStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            deflate: AttrCompressor::new(),
+        };
         store.init_schema()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            deflate: AttrCompressor::new(),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -91,6 +158,7 @@ impl PulseStore {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
 
              CREATE TABLE IF NOT EXISTS spans (
                  span_id TEXT PRIMARY KEY,
@@ -105,6 +173,7 @@ impl PulseStore {
              );
              CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms DESC);
              CREATE INDEX IF NOT EXISTS idx_spans_service_status ON spans(service, status, duration_ms);
+             CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, started_at_ms);
 
              CREATE TABLE IF NOT EXISTS logs (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,6 +185,7 @@ impl PulseStore {
                  attrs_deflate BLOB NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(timestamp_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_logs_trace ON logs(trace_id) WHERE trace_id IS NOT NULL;
 
              CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(
                  body,
@@ -130,21 +200,24 @@ impl PulseStore {
                  metric TEXT NOT NULL,
                  value REAL NOT NULL,
                  error_message TEXT
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_rum_time ON rum_events(timestamp_ms);",
         )?;
         Ok(())
     }
 
     pub fn ingest_spans(&mut self, spans: &[SpanRecord]) -> Result<usize, StorageError> {
         let tx = self.conn.transaction()?;
-        for span in spans {
-            let compressed = compress_json(&span.attributes)?;
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO spans (
                     span_id, trace_id, parent_span_id, service, name, status,
                     started_at_ms, duration_ms, attrs_deflate
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
+            )?;
+            for span in spans {
+                let compressed = self.deflate.compress_json(&span.attributes)?;
+                stmt.execute(params![
                     span.span_id,
                     span.trace_id,
                     span.parent_span_id,
@@ -154,8 +227,8 @@ impl PulseStore {
                     span.started_at_ms,
                     span.duration_ms,
                     compressed,
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(spans.len())
@@ -163,25 +236,25 @@ impl PulseStore {
 
     pub fn ingest_logs(&mut self, logs: &[LogRecord]) -> Result<usize, StorageError> {
         let tx = self.conn.transaction()?;
-        for log in logs {
-            let compressed = compress_json(&log.attributes)?;
-            tx.execute(
+        {
+            let mut insert_log = tx.prepare_cached(
                 "INSERT INTO logs (timestamp_ms, service, severity, trace_id, body, attrs_deflate)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
+            )?;
+            let mut insert_fts =
+                tx.prepare_cached("INSERT INTO logs_fts (rowid, body) VALUES (?1, ?2)")?;
+            for log in logs {
+                let compressed = self.deflate.compress_json(&log.attributes)?;
+                let rowid = insert_log.insert(params![
                     log.timestamp_ms,
                     log.service,
                     log.severity.to_uppercase(),
                     log.trace_id,
                     log.body,
                     compressed,
-                ],
-            )?;
-            let rowid = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO logs_fts (rowid, body) VALUES (?1, ?2)",
-                params![rowid, log.body],
-            )?;
+                ])?;
+                insert_fts.execute(params![rowid, log.body])?;
+            }
         }
         tx.commit()?;
         Ok(logs.len())
@@ -189,29 +262,31 @@ impl PulseStore {
 
     pub fn ingest_rum(&mut self, events: &[RumBeacon]) -> Result<usize, StorageError> {
         let tx = self.conn.transaction()?;
-        for ev in events {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO rum_events (timestamp_ms, route, metric, value, error_message)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
+            )?;
+            for ev in events {
+                stmt.execute(params![
                     ev.timestamp_ms,
                     ev.route,
                     ev.metric,
                     ev.value,
                     ev.error_message
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(events.len())
     }
 
+    /// Parses a pipe-filter DSL string and returns matching spans, newest first.
     pub fn query_spans(&self, dsl: &str) -> Result<Vec<SpanRecord>, StorageError> {
         let parsed = lumen_pulse_query::parse_query(dsl)?;
         let compiled = parsed.compile_span_sql();
         let sql = format!(
-            "SELECT trace_id, span_id, parent_span_id, service, name, status,
-                    started_at_ms, duration_ms, attrs_deflate
+            "SELECT {SPAN_COLUMNS}
              FROM spans
              WHERE {}
              ORDER BY started_at_ms DESC
@@ -220,53 +295,20 @@ impl PulseStore {
         );
         let bound = to_rusqlite_values(&compiled.params);
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bound), |r| {
-            let blob: Vec<u8> = r.get(8)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, u32>(7)?,
-                blob,
-            ))
-        })?;
+        let rows = stmt.query_map(params_from_iter(bound), read_span_row)?;
+        rows.map(|row| row?.into_record()).collect()
+    }
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (
-                trace_id,
-                span_id,
-                parent_span_id,
-                service,
-                name,
-                status,
-                started_at_ms,
-                duration_ms,
-                blob,
-            ) = row?;
-            out.push(SpanRecord {
-                trace_id,
-                span_id,
-                parent_span_id,
-                service,
-                name,
-                status,
-                started_at_ms,
-                duration_ms,
-                attributes: decompress_json(&blob)?,
-            });
-        }
-        Ok(out)
+    /// Parses a pipe-filter DSL string and returns matching logs (FTS5 for text terms), newest first.
+    pub fn query_logs_dsl(&self, dsl: &str) -> Result<Vec<LogRecord>, StorageError> {
+        let parsed = lumen_pulse_query::parse_query(dsl)?;
+        self.query_logs(&parsed)
     }
 
     pub fn query_logs(&self, query: &ParsedQuery) -> Result<Vec<LogRecord>, StorageError> {
         let compiled = query.compile_log_sql();
         let sql = format!(
-            "SELECT l.timestamp_ms, l.service, l.severity, l.trace_id, l.body, l.attrs_deflate
+            "SELECT {LOG_COLUMNS}
              FROM logs l
              WHERE {}
              ORDER BY l.timestamp_ms DESC
@@ -275,52 +317,98 @@ impl PulseStore {
         );
         let bound = to_rusqlite_values(&compiled.params);
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bound), |r| {
-            let blob: Vec<u8> = r.get(5)?;
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                blob,
-            ))
-        })?;
+        let rows = stmt.query_map(params_from_iter(bound), read_log_row)?;
+        rows.map(|row| row?.into_record()).collect()
+    }
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (timestamp_ms, service, severity, trace_id, body, blob) = row?;
-            out.push(LogRecord {
-                timestamp_ms,
-                service,
-                severity,
-                trace_id,
-                body,
-                attributes: decompress_json(&blob)?,
-            });
-        }
-        Ok(out)
+    /// Loads every span of `trace_id` (ordered by start time) and its correlated logs.
+    pub fn get_trace(&self, trace_id: &str) -> Result<TraceDetail, StorageError> {
+        let mut span_stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SPAN_COLUMNS}
+             FROM spans
+             WHERE trace_id = ?1
+             ORDER BY started_at_ms ASC, span_id ASC
+             LIMIT {MAX_TRACE_SPANS}"
+        ))?;
+        let spans = span_stmt
+            .query_map(params![trace_id], read_span_row)?
+            .map(|row| row?.into_record())
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut log_stmt = self.conn.prepare_cached(&format!(
+            "SELECT {LOG_COLUMNS}
+             FROM logs l
+             WHERE l.trace_id = ?1
+             ORDER BY l.timestamp_ms ASC, l.id ASC
+             LIMIT {MAX_TRACE_LOGS}"
+        ))?;
+        let logs = log_stmt
+            .query_map(params![trace_id], read_log_row)?
+            .map(|row| row?.into_record())
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(TraceDetail {
+            trace_id: trace_id.to_owned(),
+            spans,
+            logs,
+        })
     }
 
     /// Computes exact 10-second p50/p95/max latency buckets per service for `@lumen-ticks/core` charts.
+    ///
+    /// Percentiles use the nearest-rank method over every span in the bucket, so `p95` of
+    /// `1..=100` is exactly `95` and `p95` of two spans is the slower one. `since_ms` limits the
+    /// scan to spans that started at or after that epoch millisecond.
     pub fn compute_latency_rollups(
         &self,
         service_filter: Option<&str>,
+        since_ms: Option<i64>,
     ) -> Result<Vec<LatencyRollupBucket>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT (started_at_ms / ?1) * ?1 AS bucket, service, status, duration_ms
+        self.rollups(service_filter, since_ms, false)
+    }
+
+    /// Like [`Self::compute_latency_rollups`] with no service filter, but merges every service
+    /// into one exact series per bucket (reported as service [`ALL_SERVICES`]), so each bucket
+    /// start appears once and the series can be charted directly.
+    pub fn compute_combined_rollups(
+        &self,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<LatencyRollupBucket>, StorageError> {
+        self.rollups(None, since_ms, true)
+    }
+
+    fn rollups(
+        &self,
+        service_filter: Option<&str>,
+        since_ms: Option<i64>,
+        combined: bool,
+    ) -> Result<Vec<LatencyRollupBucket>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT (started_at_ms / ?1) * ?1 AS bucket,
+                    CASE WHEN ?4 THEN ?5 ELSE service END AS svc,
+                    status, duration_ms
              FROM spans
              WHERE (?2 IS NULL OR service = ?2)
-             ORDER BY bucket ASC, service ASC, duration_ms ASC",
+               AND (?3 IS NULL OR started_at_ms >= ?3)
+             ORDER BY bucket ASC, svc ASC, duration_ms ASC",
         )?;
-        let rows = stmt.query_map(params![ROLLUP_BUCKET_MS, service_filter], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, u32>(3)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![
+                ROLLUP_BUCKET_MS,
+                service_filter,
+                since_ms,
+                combined,
+                ALL_SERVICES
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u32>(3)?,
+                ))
+            },
+        )?;
 
         let mut buckets: Vec<LatencyRollupBucket> = Vec::new();
         let mut current_key: Option<(i64, String)> = None;
@@ -359,13 +447,131 @@ impl PulseStore {
         Ok(buckets)
     }
 
-    pub fn prune_older_than(&mut self, cutoff_ms: i64) -> Result<usize, StorageError> {
-        let deleted = self.conn.execute(
+    /// Deletes spans, logs (including their FTS5 index entries), and RUM beacons older than
+    /// `cutoff_ms` in one transaction.
+    pub fn prune_older_than(&mut self, cutoff_ms: i64) -> Result<PruneReport, StorageError> {
+        let tx = self.conn.transaction()?;
+        let spans = tx.execute(
             "DELETE FROM spans WHERE started_at_ms < ?1",
             params![cutoff_ms],
         )?;
-        Ok(deleted)
+        // `logs_fts` is an external-content table: remove index entries with the FTS5
+        // 'delete' command (which needs the original body) before deleting the rows.
+        tx.execute(
+            "INSERT INTO logs_fts (logs_fts, rowid, body)
+             SELECT 'delete', id, body FROM logs WHERE timestamp_ms < ?1",
+            params![cutoff_ms],
+        )?;
+        let logs = tx.execute(
+            "DELETE FROM logs WHERE timestamp_ms < ?1",
+            params![cutoff_ms],
+        )?;
+        let rum_events = tx.execute(
+            "DELETE FROM rum_events WHERE timestamp_ms < ?1",
+            params![cutoff_ms],
+        )?;
+        tx.commit()?;
+        Ok(PruneReport {
+            spans,
+            logs,
+            rum_events,
+        })
     }
+
+    /// Row counts for spans, logs, and RUM beacons, in that order.
+    pub fn counts(&self) -> Result<(i64, i64, i64), StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM spans),
+                    (SELECT COUNT(*) FROM logs),
+                    (SELECT COUNT(*) FROM rum_events)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+}
+
+struct SpanRow {
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    service: String,
+    name: String,
+    status: String,
+    started_at_ms: i64,
+    duration_ms: u32,
+    attrs: Vec<u8>,
+}
+
+impl SpanRow {
+    fn into_record(self) -> Result<SpanRecord, StorageError> {
+        Ok(SpanRecord {
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            parent_span_id: self.parent_span_id,
+            service: self.service,
+            name: self.name,
+            status: self.status,
+            started_at_ms: self.started_at_ms,
+            duration_ms: self.duration_ms,
+            attributes: decompress_json(&self.attrs)?,
+        })
+    }
+}
+
+fn read_span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpanRow> {
+    Ok(SpanRow {
+        trace_id: r.get(0)?,
+        span_id: r.get(1)?,
+        parent_span_id: r.get(2)?,
+        service: r.get(3)?,
+        name: r.get(4)?,
+        status: r.get(5)?,
+        started_at_ms: r.get(6)?,
+        duration_ms: r.get(7)?,
+        attrs: r.get(8)?,
+    })
+}
+
+struct LogRow {
+    timestamp_ms: i64,
+    service: String,
+    severity: String,
+    trace_id: Option<String>,
+    body: String,
+    attrs: Vec<u8>,
+}
+
+impl LogRow {
+    fn into_record(self) -> Result<LogRecord, StorageError> {
+        Ok(LogRecord {
+            timestamp_ms: self.timestamp_ms,
+            service: self.service,
+            severity: self.severity,
+            trace_id: self.trace_id,
+            body: self.body,
+            attributes: decompress_json(&self.attrs)?,
+        })
+    }
+}
+
+fn read_log_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogRow> {
+    Ok(LogRow {
+        timestamp_ms: r.get(0)?,
+        service: r.get(1)?,
+        severity: r.get(2)?,
+        trace_id: r.get(3)?,
+        body: r.get(4)?,
+        attrs: r.get(5)?,
+    })
+}
+
+/// Nearest-rank percentile: the smallest value with at least `pct`% of samples at or below it.
+fn nearest_rank(sorted: &[u32], pct: usize) -> u32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (pct * sorted.len()).div_ceil(100).max(1);
+    sorted[rank.min(sorted.len()) - 1]
 }
 
 fn summarize_bucket(
@@ -374,21 +580,13 @@ fn summarize_bucket(
     sorted_durations: &[u32],
     error_count: u64,
 ) -> LatencyRollupBucket {
-    let total = sorted_durations.len();
-    let percentile = |pct: usize| -> u32 {
-        if total == 0 {
-            return 0;
-        }
-        let idx = ((total - 1) * pct) / 100;
-        sorted_durations[idx]
-    };
     LatencyRollupBucket {
         bucket_start_ms,
         service,
-        total_count: total as u64,
+        total_count: sorted_durations.len() as u64,
         error_count,
-        p50_ms: percentile(50),
-        p95_ms: percentile(95),
+        p50_ms: nearest_rank(sorted_durations, 50),
+        p95_ms: nearest_rank(sorted_durations, 95),
         max_ms: sorted_durations.last().copied().unwrap_or(0),
     }
 }
@@ -403,11 +601,38 @@ fn to_rusqlite_values(params: &[SqlParam]) -> Vec<SqlValue> {
         .collect()
 }
 
-fn compress_json(value: &Value) -> Result<Vec<u8>, StorageError> {
-    let raw = serde_json::to_vec(value)?;
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&raw)?;
-    Ok(encoder.finish()?)
+/// zlib (RFC 1950) attribute codec with a reusable deflate state and scratch buffer.
+struct AttrCompressor {
+    state: Compress,
+    json: Vec<u8>,
+}
+
+impl AttrCompressor {
+    fn new() -> Self {
+        Self {
+            state: Compress::new(Compression::fast(), true),
+            json: Vec::with_capacity(1024),
+        }
+    }
+
+    fn compress_json(&mut self, value: &Value) -> Result<Vec<u8>, StorageError> {
+        self.json.clear();
+        serde_json::to_writer(&mut self.json, value)?;
+        self.state.reset();
+        // Deflate output never exceeds input by more than a few bytes per 16 KiB block.
+        let mut out = Vec::with_capacity(self.json.len() + self.json.len() / 1000 + 64);
+        loop {
+            let consumed = usize::try_from(self.state.total_in()).unwrap_or(usize::MAX);
+            let status = self
+                .state
+                .compress_vec(&self.json[consumed..], &mut out, FlushCompress::Finish)
+                .map_err(std::io::Error::other)?;
+            match status {
+                Status::StreamEnd => return Ok(out),
+                Status::Ok | Status::BufError => out.reserve(out.capacity().max(64)),
+            }
+        }
+    }
 }
 
 fn decompress_json(blob: &[u8]) -> Result<Value, StorageError> {
@@ -418,81 +643,4 @@ fn decompress_json(blob: &[u8]) -> Result<Value, StorageError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn stores_spans_fts5_logs_and_computes_percentiles() {
-        let mut store = PulseStore::open_in_memory().expect("open");
-        store
-            .ingest_spans(&[
-                SpanRecord {
-                    trace_id: "t1".to_owned(),
-                    span_id: "s1".to_owned(),
-                    parent_span_id: None,
-                    service: "checkout".to_owned(),
-                    name: "POST /charge".to_owned(),
-                    status: "ok".to_owned(),
-                    started_at_ms: 1_764_590_001_000,
-                    duration_ms: 45,
-                    attributes: json!({"http.status_code": 200}),
-                },
-                SpanRecord {
-                    trace_id: "t2".to_owned(),
-                    span_id: "s2".to_owned(),
-                    parent_span_id: None,
-                    service: "checkout".to_owned(),
-                    name: "POST /charge".to_owned(),
-                    status: "error".to_owned(),
-                    started_at_ms: 1_764_590_004_000,
-                    duration_ms: 380,
-                    attributes: json!({"http.status_code": 504}),
-                },
-            ])
-            .expect("ingest spans");
-
-        let slow = store
-            .query_spans("service:checkout status:error duration:>200ms")
-            .expect("query spans");
-        assert_eq!(slow.len(), 1);
-        assert_eq!(slow[0].span_id, "s2");
-        assert_eq!(slow[0].attributes["http.status_code"], 504);
-
-        store
-            .ingest_logs(&[
-                LogRecord {
-                    timestamp_ms: 1_764_590_004_010,
-                    service: "checkout".to_owned(),
-                    severity: "error".to_owned(),
-                    trace_id: Some("t2".to_owned()),
-                    body: "upstream gateway deadline exceeded on stripe".to_owned(),
-                    attributes: json!({"attempt": 3}),
-                },
-                LogRecord {
-                    timestamp_ms: 1_764_590_004_020,
-                    service: "auth".to_owned(),
-                    severity: "info".to_owned(),
-                    trace_id: None,
-                    body: "session token refreshed".to_owned(),
-                    attributes: json!({}),
-                },
-            ])
-            .expect("ingest logs");
-
-        let log_q = lumen_pulse_query::parse_query(r#"service:checkout "deadline exceeded""#)
-            .expect("parse log q");
-        let matched_logs = store.query_logs(&log_q).expect("query logs");
-        assert_eq!(matched_logs.len(), 1);
-        assert_eq!(matched_logs[0].trace_id.as_deref(), Some("t2"));
-
-        let rollups = store
-            .compute_latency_rollups(Some("checkout"))
-            .expect("rollups");
-        assert_eq!(rollups.len(), 1);
-        assert_eq!(rollups[0].total_count, 2);
-        assert_eq!(rollups[0].error_count, 1);
-        assert_eq!(rollups[0].max_ms, 380);
-    }
-}
+mod tests;

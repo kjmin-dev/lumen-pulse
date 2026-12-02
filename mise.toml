@@ -51,6 +51,10 @@ run = [
   "cargo test --workspace",
 ]
 
+[tasks.bench]
+description = "Measure docs/design.md server performance gates on a release build (fails if any gate is missed)"
+run = "cargo run --release --locked -p lumen-pulse -- bench"
+
 [tasks.check]
 description = "Run every check enforced in CI"
 depends = ["check:docs", "check:workflows", "check:js", "check:rust"]

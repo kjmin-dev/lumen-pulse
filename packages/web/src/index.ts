@@ -75,8 +75,13 @@ export class RumCollector {
       ({
         send: async (url, batch) => {
           const payload = JSON.stringify(batch);
-          if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-            navigator.sendBeacon(url, payload);
+          // sendBeacon posts the string as text/plain (no CORS preflight). It returns false when
+          // the browser refuses to queue the payload, so fall back to a keepalive fetch.
+          if (
+            typeof navigator !== 'undefined' &&
+            typeof navigator.sendBeacon === 'function' &&
+            navigator.sendBeacon(url, payload)
+          ) {
             return;
           }
           await fetch(url, {

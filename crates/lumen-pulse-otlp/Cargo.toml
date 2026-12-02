@@ -1,0 +1,19 @@
+[package]
+name = "lumen-pulse-otlp"
+description = "OTLP/HTTP trace and log request decoding (Protobuf + JSON, gzip/deflate) into Lumen Pulse storage records."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+lumen-pulse-storage.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

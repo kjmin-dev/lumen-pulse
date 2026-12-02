@@ -12,13 +12,14 @@
 
 ## 구성
 
-| 경로                         | 스택                                               | 역할                                                                                     |
-| ---------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `crates/lumen-pulse-query`   | Rust 1.100                                         | 파이프 필터 쿼리 DSL 파서 및 파라미터 바인딩 SQL 컴파일러                                |
-| `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | 스팬·FTS5 로그·RUM 이벤트 압축 저장소 및 10초 레이턴시 롤업 집계기                       |
-| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` 단일 실행 파일 (`serve`, `seed`, `query`)                                  |
-| `packages/web`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` 무의존성 W3C `traceparent` 생성기, `RumCollector`, 차트 시리즈 어댑터 |
-| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 실시간 필터 DSL, p95 차트, 트레이스-로그 상관 조회 콘솔                                  |
+| 경로                         | 스택                                               | 역할                                                                                      |
+| ---------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `crates/lumen-pulse-query`   | Rust 1.100                                         | 파이프 필터 쿼리 DSL 파서 및 파라미터 바인딩 SQL 컴파일러                                 |
+| `crates/lumen-pulse-otlp`    | Rust 1.100, `prost`, Flate2                        | OTLP/HTTP 트레이스·로그 디코더 (Protobuf·OTLP/JSON, gzip/deflate) 및 부분 성공 집계       |
+| `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | 스팬·FTS5 로그·RUM 이벤트 압축 저장소 및 10초 레이턴시 롤업 집계기                        |
+| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` 단일 실행 파일 (`serve`, `seed`, `query`, `bench`), 수집·조회 API, TTL 보존 |
+| `packages/web`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` 무의존성 W3C `traceparent` 생성기, `RumCollector`, 차트 시리즈 어댑터  |
+| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | DSL 스팬·로그 검색, p50/p95 롤업 차트, 상관 로그를 포함한 트레이스 워터폴 콘솔            |
 
 ## 시작하기
 
@@ -27,6 +28,25 @@ mise trust
 mise install
 mise run check
 ```
+
+샘플 데이터를 넣고 서버와 콘솔을 실행합니다.
+
+```sh
+cargo run -p lumen-pulse -- seed pulse.db
+cargo run -p lumen-pulse -- serve --db pulse.db --listen 127.0.0.1:4318
+pnpm dev:console
+```
+
+## OpenTelemetry 데이터 전송
+
+`lumen-pulse serve`는 표준 OTLP/HTTP 포트에서 `application/x-protobuf`와 `application/json`, `gzip`/`deflate` 압축을 모두 받습니다. 기존 OpenTelemetry SDK는 엔드포인트만 지정하면 그대로 전송할 수 있습니다.
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # 또는 http/json
+```
+
+라우트와 필드 매핑은 [README](README.md#sending-opentelemetry-data)와 [설계 문서](docs/design.md#6-otlphttp-ingestion)를 참고하세요. `mise run bench`는 릴리스 빌드에서 성능 게이트를 측정하고, 목표를 놓치면 실패합니다.
 
 ## 라이선스
 

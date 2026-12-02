@@ -65,6 +65,14 @@ describe('buildWaterfall', () => {
     const { rows } = buildWaterfall([precise, span('long', null, 0, 1_000)]);
     expect(rows.every((r) => r.width > 0)).toBe(true);
     expect(buildWaterfall([]).rows).toEqual([]);
+
+    // Sub-millisecond traces report their real length instead of a 1 ms floor.
+    const fast = buildWaterfall([span('only', null, 5, 0.42)]);
+    expect(fast.totalMs).toBeCloseTo(0.42);
+    expect(fast.rows[0]?.width).toBeCloseTo(1);
+    const instant = buildWaterfall([span('zero', null, 5, 0)]);
+    expect(instant.totalMs).toBe(0);
+    expect(instant.rows[0]?.width).toBeGreaterThan(0);
   });
 });
 

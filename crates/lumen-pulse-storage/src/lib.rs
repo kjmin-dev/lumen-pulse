@@ -10,11 +10,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+mod heatmap;
+pub use heatmap::{
+    EXEMPLAR_CELLS_PER_COLUMN, HeatmapError, HeatmapExemplar, HeatmapWindow, HeatmapWindowError,
+    LatencyHeatmap, MAX_HEATMAP_COLUMNS, MAX_HEATMAP_RANGE_MS, ROWS_PER_OCTAVE, latency_row,
+    row_lower_us,
+};
+
 pub const ROLLUP_BUCKET_MS: i64 = 10_000;
 /// `PRAGMA user_version` of the current schema. Version 0 is either a fresh database or the
 /// pre-versioning layout (spans keyed by `span_id` alone, whole-millisecond durations), which
 /// [`PulseStore::open`] migrates in place.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 /// Service name reported by [`PulseStore::compute_combined_rollups`] buckets.
 pub const ALL_SERVICES: &str = "*";
 
@@ -32,6 +39,36 @@ pub enum StorageError {
         "database schema version {found} is newer than this lumen-pulse supports ({SCHEMA_VERSION})"
     )]
     UnsupportedSchema { found: i64 },
+}
+
+/// Records a live tail missed, from [`PulseStore::spans_after`] / [`PulseStore::logs_after`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replay<T> {
+    /// `(rowid, record)`, oldest first.
+    pub records: Vec<(i64, T)>,
+    /// Matching records older than those returned (left out by the limit).
+    pub skipped: u64,
+}
+
+/// Bounds `GET /api/spans` ANDs with the DSL: `started_at_ms` in `[from_ms, to_ms)` and
+/// `duration_us` in `[min_duration_us, max_duration_us)`, each optional (a heatmap selection).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpanBounds {
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub min_duration_us: Option<i64>,
+    pub max_duration_us: Option<i64>,
+    pub order: SpanOrder,
+}
+
+/// Order of `GET /api/spans` results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpanOrder {
+    /// Newest first (the default).
+    #[default]
+    Newest,
+    /// Slowest first, then newest.
+    Slowest,
 }
 
 /// A stored span, identified by `(trace_id, span_id)`. Serialized as camelCase JSON (the
@@ -242,8 +279,13 @@ impl PulseStore {
             tx.execute_batch(&SPANS_DDL_V2.replace("spans_v2", "spans"))?;
         }
         tx.execute_batch(
+            // v3 replaced `idx_spans_time (started_at_ms DESC)` with indexes that also cover
+            // `duration_us`, so latency heatmaps over a time range (all spans, or one service's)
+            // read only the index. Newest-first listings scan the same index backwards.
             "DROP INDEX IF EXISTS idx_spans_trace;
-             CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms DESC);
+             DROP INDEX IF EXISTS idx_spans_time;
+             CREATE INDEX IF NOT EXISTS idx_spans_time_duration ON spans(started_at_ms, duration_us);
+             CREATE INDEX IF NOT EXISTS idx_spans_service_time ON spans(service, started_at_ms, duration_us);
              CREATE INDEX IF NOT EXISTS idx_spans_service_status ON spans(service, status, duration_us);
 
              CREATE TABLE IF NOT EXISTS logs (
@@ -287,7 +329,18 @@ impl PulseStore {
     }
 
     pub fn ingest_spans(&mut self, spans: &[SpanRecord]) -> Result<usize, StorageError> {
+        self.ingest_spans_with_rowids(spans)
+            .map(|rowids| rowids.len())
+    }
+
+    /// Stores spans in one transaction and returns each one's rowid, the live tail's resume
+    /// cursor (see [`Self::spans_after`]).
+    pub fn ingest_spans_with_rowids(
+        &mut self,
+        spans: &[SpanRecord],
+    ) -> Result<Vec<i64>, StorageError> {
         let tx = self.conn.transaction()?;
+        let mut rowids = Vec::with_capacity(spans.len());
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO spans (
@@ -297,7 +350,7 @@ impl PulseStore {
             )?;
             for span in spans {
                 let compressed = self.deflate.compress_json(&span.attributes)?;
-                stmt.execute(params![
+                rowids.push(stmt.insert(params![
                     span.trace_id,
                     span.span_id,
                     span.parent_span_id,
@@ -307,15 +360,25 @@ impl PulseStore {
                     span.started_at_ms,
                     i64::try_from(span.duration_us()).unwrap_or(i64::MAX),
                     compressed,
-                ])?;
+                ])?);
             }
         }
         tx.commit()?;
-        Ok(spans.len())
+        Ok(rowids)
     }
 
     pub fn ingest_logs(&mut self, logs: &[LogRecord]) -> Result<usize, StorageError> {
+        self.ingest_logs_with_rowids(logs)
+            .map(|rowids| rowids.len())
+    }
+
+    /// Stores logs in one transaction and returns each one's id (see [`Self::logs_after`]).
+    pub fn ingest_logs_with_rowids(
+        &mut self,
+        logs: &[LogRecord],
+    ) -> Result<Vec<i64>, StorageError> {
         let tx = self.conn.transaction()?;
+        let mut rowids = Vec::with_capacity(logs.len());
         {
             let mut insert_log = tx.prepare_cached(
                 "INSERT INTO logs (timestamp_ms, service, severity, trace_id, body, attrs_deflate)
@@ -334,10 +397,130 @@ impl PulseStore {
                     compressed,
                 ])?;
                 insert_fts.execute(params![rowid, log.body])?;
+                rowids.push(rowid);
             }
         }
         tx.commit()?;
-        Ok(logs.len())
+        Ok(rowids)
+    }
+
+    /// The largest span rowid and log id stored (0 for an empty table): where a live tail's
+    /// cursor starts.
+    pub fn max_rowids(&self) -> Result<(i64, i64), StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT COALESCE(MAX(rowid), 0) FROM spans),
+                    (SELECT COALESCE(MAX(id), 0) FROM logs)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Spans `query` selects with rowids in `(after, upto]`, oldest first: the newest `limit`
+    /// of them, plus how many older ones were left out. Its `| limit` does not apply.
+    pub fn spans_after(
+        &self,
+        query: &ParsedQuery,
+        after: i64,
+        upto: i64,
+        limit: u32,
+    ) -> Result<Replay<SpanRecord>, StorageError> {
+        let compiled = query.compile_span_sql();
+        self.replay(
+            &compiled,
+            (
+                "FROM spans WHERE",
+                "rowid",
+                &format!("rowid, {SPAN_COLUMNS}"),
+            ),
+            (after, upto, limit),
+            |r| {
+                let rowid: i64 = r.get(0)?;
+                let row = SpanRow {
+                    trace_id: r.get(1)?,
+                    span_id: r.get(2)?,
+                    parent_span_id: r.get(3)?,
+                    service: r.get(4)?,
+                    name: r.get(5)?,
+                    status: r.get(6)?,
+                    started_at_ms: r.get(7)?,
+                    duration_us: r.get(8)?,
+                    attrs: r.get(9)?,
+                };
+                Ok((rowid, row))
+            },
+            SpanRow::into_record,
+        )
+    }
+
+    /// Logs `query` selects (FTS5 for text terms) with ids in `(after, upto]`, oldest first: the
+    /// newest `limit` of them, plus how many older ones were left out.
+    pub fn logs_after(
+        &self,
+        query: &ParsedQuery,
+        after: i64,
+        upto: i64,
+        limit: u32,
+    ) -> Result<Replay<LogRecord>, StorageError> {
+        let compiled = query.compile_log_sql();
+        self.replay(
+            &compiled,
+            ("FROM logs l WHERE", "l.id", &format!("l.id, {LOG_COLUMNS}")),
+            (after, upto, limit),
+            |r| {
+                let rowid: i64 = r.get(0)?;
+                let row = LogRow {
+                    timestamp_ms: r.get(1)?,
+                    service: r.get(2)?,
+                    severity: r.get(3)?,
+                    trace_id: r.get(4)?,
+                    body: r.get(5)?,
+                    attrs: r.get(6)?,
+                };
+                Ok((rowid, row))
+            },
+            LogRow::into_record,
+        )
+    }
+
+    fn replay<R, T>(
+        &self,
+        compiled: &lumen_pulse_query::CompiledSql,
+        (from, id, columns): (&str, &str, &str),
+        (after, upto, limit): (i64, i64, u32),
+        read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<(i64, R)>,
+        into: impl Fn(R) -> Result<T, StorageError>,
+    ) -> Result<Replay<T>, StorageError> {
+        let mut bound = to_rusqlite_values(&compiled.params);
+        let first = bound.len() + 1;
+        bound.push(SqlValue::Integer(after));
+        bound.push(SqlValue::Integer(upto));
+        let filter = format!(
+            "{from} ({}) AND {id} > ?{first} AND {id} <= ?{}",
+            compiled.where_clause,
+            first + 1
+        );
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {columns} {filter} ORDER BY {id} DESC LIMIT {limit}"
+        ))?;
+        let mut records = stmt
+            .query_map(params_from_iter(bound.iter()), &read)?
+            .map(|row| {
+                let (rowid, raw) = row?;
+                Ok((rowid, into(raw)?))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        records.reverse();
+        let skipped = if records.len() < limit as usize {
+            0
+        } else {
+            let total: i64 = self.conn.query_row(
+                &format!("SELECT COUNT(*) {filter}"),
+                params_from_iter(bound.iter()),
+                |r| r.get(0),
+            )?;
+            u64::try_from(total).unwrap_or(0) - records.len() as u64
+        };
+        Ok(Replay { records, skipped })
     }
 
     pub fn ingest_rum(&mut self, events: &[RumBeacon]) -> Result<usize, StorageError> {
@@ -363,17 +546,44 @@ impl PulseStore {
 
     /// Parses a pipe-filter DSL string and returns matching spans, newest first.
     pub fn query_spans(&self, dsl: &str) -> Result<Vec<SpanRecord>, StorageError> {
+        self.query_spans_within(dsl, &SpanBounds::default())
+    }
+
+    /// [`Self::query_spans`] narrowed to `bounds` (a latency-heatmap selection) and ordered as
+    /// `bounds.order` says.
+    pub fn query_spans_within(
+        &self,
+        dsl: &str,
+        bounds: &SpanBounds,
+    ) -> Result<Vec<SpanRecord>, StorageError> {
         let parsed = lumen_pulse_query::parse_query(dsl)?;
         let compiled = parsed.compile_span_sql();
+        let mut bound = to_rusqlite_values(&compiled.params);
+        let mut clauses = vec![format!("({})", compiled.where_clause)];
+        for (column, op, value) in [
+            ("started_at_ms", ">=", bounds.from_ms),
+            ("started_at_ms", "<", bounds.to_ms),
+            ("duration_us", ">=", bounds.min_duration_us),
+            ("duration_us", "<", bounds.max_duration_us),
+        ] {
+            if let Some(value) = value {
+                bound.push(SqlValue::Integer(value));
+                clauses.push(format!("{column} {op} ?{}", bound.len()));
+            }
+        }
+        let order = match bounds.order {
+            SpanOrder::Newest => "started_at_ms DESC",
+            SpanOrder::Slowest => "duration_us DESC, started_at_ms DESC",
+        };
         let sql = format!(
             "SELECT {SPAN_COLUMNS}
              FROM spans
              WHERE {}
-             ORDER BY started_at_ms DESC
+             ORDER BY {order}
              LIMIT {}",
-            compiled.where_clause, compiled.limit
+            clauses.join(" AND "),
+            compiled.limit
         );
-        let bound = to_rusqlite_values(&compiled.params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bound), read_span_row)?;
         rows.map(|row| row?.into_record()).collect()

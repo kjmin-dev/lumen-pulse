@@ -5,6 +5,10 @@
 // official OpenTelemetry SDK program that exports a 3-level trace plus span-correlated logs to
 // OTEL_EXPORTER_OTLP_ENDPOINT, and verifies the stored trace tree, the query API, and the live
 // tail. Exits non-zero if any variant fails.
+//
+// Every SDK is covered uncompressed, gzip, and zstd (the Node and Go exporters have no native
+// zstd option, so their zstd variants compress the SDK-serialized request in a custom
+// transport; see node-exporter.ts and ../../go/main.go).
 import { execFile, spawn } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -53,7 +57,7 @@ async function startServer(): Promise<{ base: string; stop: () => void }> {
 async function buildVariants(): Promise<Variant[]> {
   const variants: Variant[] = [];
   if (only.has('node')) {
-    for (const mode of ['proto', 'json', 'proto-gzip', 'json-gzip']) {
+    for (const mode of ['proto', 'json', 'proto-gzip', 'json-gzip', 'proto-zstd', 'json-zstd']) {
       variants.push({
         sdk: 'node',
         label: `Node.js ${mode}`,
@@ -70,6 +74,7 @@ async function buildVariants(): Promise<Variant[]> {
     for (const [mode, service] of [
       ['plain', 'e2e-go'],
       ['gzip', 'e2e-go-gzip'],
+      ['zstd', 'e2e-go-zstd'],
     ] as const) {
       variants.push({ sdk: 'go', label: `Go ${mode}`, service, command: out, args: [mode] });
     }

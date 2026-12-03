@@ -1,7 +1,14 @@
-// Usage: node src/node-exporter.ts <proto|json|proto-gzip|json-gzip>
+// Usage: node src/node-exporter.ts <proto|json|proto-gzip|json-gzip|proto-zstd|json-zstd>
 //
 // Exports a 3-level trace and one span-correlated log with the official Node.js OTel SDK to
 // $OTEL_EXPORTER_OTLP_ENDPOINT, then prints the span IDs as JSON on stdout for run.ts to verify.
+//
+// The official Node OTLP exporters only offer gzip, so the `*-zstd` modes assemble the same
+// pipeline from its public parts (OTLPExporterBase + createOtlpNetworkExportDelegate with the
+// official Protobuf/JSON serializers from @opentelemetry/otlp-transformer) and swap in a
+// transport that zstd-compresses each serialized request and POSTs it with
+// `Content-Encoding: zstd`.
+import { zstdCompressSync } from 'node:zlib';
 import { context, DiagLogLevel, diag, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import { SeverityNumber } from '@opentelemetry/api-logs';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
@@ -10,7 +17,26 @@ import { OTLPLogExporter as JsonLogExporter } from '@opentelemetry/exporter-logs
 import { OTLPLogExporter as ProtoLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
 import { OTLPTraceExporter as JsonTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { OTLPTraceExporter as ProtoTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
-import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base';
+import {
+  CompressionAlgorithm,
+  createOtlpNetworkExportDelegate,
+  type ExportResponse,
+  ExporterMetrics,
+  getSharedConfigurationDefaults,
+  type IExporterTransport,
+  OTLPExporterBase,
+  OTLPExporterError,
+} from '@opentelemetry/otlp-exporter-base';
+import {
+  type IExporterMetricsHelper,
+  type ISerializer,
+  JsonLogsSerializer,
+  JsonTraceSerializer,
+  LogsExporterMetricsHelper,
+  ProtobufLogsSerializer,
+  ProtobufTraceSerializer,
+  TraceExporterMetricsHelper,
+} from '@opentelemetry/otlp-transformer';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import {
   BatchLogRecordProcessor,
@@ -25,7 +51,7 @@ import {
   TracerProvider,
 } from '@opentelemetry/sdk-trace';
 
-const MODES = ['proto', 'json', 'proto-gzip', 'json-gzip'] as const;
+const MODES = ['proto', 'json', 'proto-gzip', 'json-gzip', 'proto-zstd', 'json-zstd'] as const;
 type Mode = (typeof MODES)[number];
 
 function isMode(value: string): value is Mode {
@@ -91,14 +117,103 @@ function checkedLogs(inner: LogRecordExporter): LogRecordExporter {
   };
 }
 
-const compression = mode.endsWith('-gzip') ? CompressionAlgorithm.GZIP : CompressionAlgorithm.NONE;
-const json = mode.startsWith('json');
-const traceExporter = json
-  ? new JsonTraceExporter({ compression })
-  : new ProtoTraceExporter({ compression });
-const logExporter = json
-  ? new JsonLogExporter({ compression })
-  : new ProtoLogExporter({ compression });
+const endpoint = (process.env['OTEL_EXPORTER_OTLP_ENDPOINT'] ?? 'http://localhost:4318').replace(
+  /\/+$/,
+  '',
+);
+let zstdRequests = 0;
+
+/** POSTs each serialized OTLP request zstd-compressed with `Content-Encoding: zstd`. */
+function zstdTransport(url: string, contentType: string): IExporterTransport {
+  return {
+    async send(data: Uint8Array, timeoutMillis: number): Promise<ExportResponse> {
+      const body = zstdCompressSync(data);
+      zstdRequests += 1;
+      console.error(
+        `[zstd] ${new URL(url).pathname} ${data.byteLength} -> ${body.byteLength} bytes`,
+      );
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': contentType, 'Content-Encoding': 'zstd' },
+          body,
+          signal: AbortSignal.timeout(timeoutMillis),
+        });
+        const payload = new Uint8Array(await response.arrayBuffer());
+        if (response.ok) return { status: 'success', data: payload };
+        const text = new TextDecoder().decode(payload);
+        return {
+          status: 'failure',
+          error: new OTLPExporterError(`HTTP ${response.status}`, response.status, text),
+        };
+      } catch (error) {
+        return {
+          status: 'failure',
+          error: error instanceof Error ? error : new Error(String(error)),
+        };
+      }
+    },
+    shutdown: () => undefined,
+  };
+}
+
+function zstdExporter<Internal, Response>(
+  signal: 'traces' | 'logs',
+  serializer: ISerializer<Internal, Response>,
+  metricsHelper: IExporterMetricsHelper<Internal>,
+  contentType: string,
+): OTLPExporterBase<Internal> {
+  const url = `${endpoint}/v1/${signal}`;
+  const metrics = new ExporterMetrics<Internal>({
+    componentType: `e2e_otlp_zstd_${signal}_exporter`,
+    metricsHelper,
+    url,
+    meterProvider: undefined,
+    responseAttributesFromError: () => ({}),
+  });
+  const delegate = createOtlpNetworkExportDelegate(
+    getSharedConfigurationDefaults(),
+    serializer,
+    metrics,
+    zstdTransport(url, contentType),
+  );
+  return new OTLPExporterBase(delegate);
+}
+
+function makeExporters(): { traceExporter: SpanExporter; logExporter: LogRecordExporter } {
+  const json = mode.startsWith('json');
+  if (mode.endsWith('-zstd')) {
+    const contentType = json ? 'application/json' : 'application/x-protobuf';
+    return {
+      traceExporter: zstdExporter(
+        'traces',
+        json ? JsonTraceSerializer : ProtobufTraceSerializer,
+        TraceExporterMetricsHelper,
+        contentType,
+      ),
+      logExporter: zstdExporter(
+        'logs',
+        json ? JsonLogsSerializer : ProtobufLogsSerializer,
+        LogsExporterMetricsHelper,
+        contentType,
+      ),
+    };
+  }
+  const compression = mode.endsWith('-gzip')
+    ? CompressionAlgorithm.GZIP
+    : CompressionAlgorithm.NONE;
+  return json
+    ? {
+        traceExporter: new JsonTraceExporter({ compression }),
+        logExporter: new JsonLogExporter({ compression }),
+      }
+    : {
+        traceExporter: new ProtoTraceExporter({ compression }),
+        logExporter: new ProtoLogExporter({ compression }),
+      };
+}
+
+const { traceExporter, logExporter } = makeExporters();
 
 const resource = resourceFromAttributes({ 'service.name': service, 'service.version': '1.2.3' });
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
@@ -176,6 +291,11 @@ await tracerProvider.forceFlush();
 await loggerProvider.forceFlush();
 await tracerProvider.shutdown();
 await loggerProvider.shutdown();
+
+// Traces and logs each go out in at least one request through the zstd transport.
+if (mode.endsWith('-zstd') && zstdRequests < 2) {
+  failures.push(`zstd transport sent ${zstdRequests} request(s), expected at least 2`);
+}
 
 console.log(JSON.stringify({ service, expectLogs: 1, ...ids }));
 if (failures.length > 0) {

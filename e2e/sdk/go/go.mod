@@ -3,6 +3,7 @@ module github.com/kjmin-dev/lumen-pulse/e2e/sdk/go
 go 1.27.2
 
 require (
+	github.com/klauspost/compress v1.19.1
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp v0.23.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.47.0

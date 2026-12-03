@@ -19,7 +19,7 @@
 | `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | 스팬·FTS5 로그·RUM 이벤트 압축 저장소, 10초 레이턴시 롤업, 버전 관리 스키마 마이그레이션                   |
 | `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` 단일 실행 파일 (`serve`, `seed`, `query`, `bench`), 수집·조회 API, SSE 라이브 테일, TTL 보존 |
 | `packages/web`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` 무의존성 W3C `traceparent` 생성기, `RumCollector`, 차트 시리즈 어댑터                   |
-| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | DSL 스팬·로그 검색, 라이브 테일, p50/p95 롤업 차트, 상관 로그를 포함한 트레이스 워터폴 콘솔                |
+| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | DSL 스팬·로그 검색, 라이브 테일, p50/p95 롤업 차트, WebGPU 레이턴시 히트맵, 트레이스 워터폴 콘솔           |
 | `e2e/sdk`                    | Node.js·Go·Rust OpenTelemetry SDK                  | `mise run e2e:sdk`: 실제 SDK로 실제 서버에 전송해 저장·조회 API·라이브 테일을 검증                         |
 
 ## 시작하기
@@ -47,11 +47,15 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # 또는 http/json
 ```
 
+서버를 공유한다면 `--ingest-token`(OTLP 전송 시 `Authorization: Bearer <토큰>`, 예: `OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <토큰>"`)과 `--read-token`(콘솔은 한 번 입력받아 HttpOnly 세션 쿠키로 유지하고, 스크립트는 Bearer 헤더로 전송)으로 수집과 조회를 보호할 수 있습니다. 각각 `LUMEN_PULSE_INGEST_TOKEN`, `LUMEN_PULSE_READ_TOKEN` 환경 변수로도 지정할 수 있으며 `/v1/rum`과 `/healthz`는 항상 열려 있습니다.
+
 라우트와 필드 매핑은 [README](README.md#sending-opentelemetry-data)와 [설계 문서](docs/design.md#6-otlphttp-ingestion)를 참고하세요.
 
-`GET /api/tail?q=<DSL>`은 조건에 맞는 스팬과 로그를 WAL에 커밋되는 즉시 Server-Sent Events로 실시간 전달합니다. 콘솔의 라이브 테일 패널이 이 스트림을 사용합니다. 자세한 내용은 [설계 문서](docs/design.md#9-live-tail-get-apitail)를 참고하세요.
+`GET /api/tail?q=<DSL>`은 조건에 맞는 스팬과 로그를 WAL에 커밋되는 즉시 Server-Sent Events로 실시간 전달합니다. 콘솔의 라이브 테일 패널이 이 스트림을 사용하며, 연결이 끊겼다가 다시 붙으면 `Last-Event-ID`부터 그사이 커밋된 레코드를 저장소에서 재생합니다. 자세한 내용은 [설계 문서](docs/design.md#9-live-tail-get-apitail)를 참고하세요.
 
-`mise run bench`는 릴리스 빌드에서 성능 게이트(라이브 테일 2,000 이벤트/초 p99 포함)를 측정하고, 목표를 놓치면 실패합니다. `mise run e2e:sdk`는 공식 Node.js·Go·Rust OpenTelemetry SDK로 실제 서버에 전송해 트레이스 트리, 검색 API, 라이브 테일을 검증합니다 (Go 필요).
+`GET /api/heatmap?q=<DSL>`은 시간 열 × 로그 레이턴시 행(2배마다 8행)별 스팬 수와 열마다 가장 느린 칸의 예시 스팬(exemplar)을 돌려줍니다. 콘솔 히트맵에서 영역을 드래그하면 확대와 함께 가장 느린 스팬 목록이 열리고, 이상치 군집이면 미리 받아 둔 트레이스 워터폴이 한 프레임 안에 표시됩니다. 자세한 내용은 [설계 문서](docs/design.md#10-latency-heatmap-get-apiheatmap)를 참고하세요.
+
+`mise run bench`는 릴리스 빌드에서 성능 게이트(히트맵 100만 스팬 p95, 라이브 테일 2,000 이벤트/초 p99 포함)를 측정하고, 목표를 놓치면 실패합니다. `mise run e2e:sdk`는 공식 Node.js·Go·Rust OpenTelemetry SDK로 실제 서버에 전송해 트레이스 트리, 검색 API, 라이브 테일을 검증합니다 (Go 필요).
 
 ## 라이선스
 

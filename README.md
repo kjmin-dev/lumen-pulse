@@ -39,6 +39,8 @@ cargo run -p lumen-pulse -- query --logs pulse.db 'level:error "deadline exceede
 cargo run -p lumen-pulse -- serve --db pulse.db --listen 127.0.0.1:4318 --retention-hours 72
 ```
 
+To require tokens, pass `--ingest-token` (OTLP exporters send `Authorization: Bearer <token>`, e.g. `OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>"`) and/or `--read-token` (the console asks for it once and keeps an HttpOnly session cookie; scripts send it as a bearer token). Both also read `LUMEN_PULSE_INGEST_TOKEN` / `LUMEN_PULSE_READ_TOKEN`; `/v1/rum` and `/healthz` stay open.
+
 Launch the Micro-APM web console (the Vite dev server proxies `/api` to `LUMEN_PULSE_URL`, default `http://127.0.0.1:4318`):
 
 ```sh
@@ -55,23 +57,29 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # or http/json
 export OTEL_EXPORTER_OTLP_COMPRESSION=gzip         # optional; zstd also accepted
 ```
 
-| Route                  | Accepts                                                                                                                           |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /v1/traces`      | OTLP `ExportTraceServiceRequest` as `application/x-protobuf` or `application/json`, optional `gzip`/`zstd`/`deflate`; JSON arrays |
-| `POST /v1/logs`        | OTLP `ExportLogsServiceRequest` (same encodings); log records keep their `trace_id` for trace correlation                         |
-| `POST /v1/rum`         | `@lumen-pulse/web` `RumCollector` batches (any content type, so `navigator.sendBeacon` needs no CORS preflight)                   |
-| `GET /api/spans?q=`    | Pipe-filter DSL span search                                                                                                       |
-| `GET /api/logs?q=`     | Pipe-filter DSL log search; text terms use FTS5 phrases                                                                           |
-| `GET /api/traces/{id}` | One trace's spans and correlated logs                                                                                             |
-| `GET /api/rollups`     | 10s p50/p95/max buckets; `service`, `sinceMs`, and `combined=true` (all services merged) parameters                               |
-| `GET /api/tail?q=`     | Server-Sent Events live tail of spans and logs matching the DSL as they commit; `kind=spans\|logs` narrows it                     |
-| `GET /api/stats`       | Stored span, log, and RUM counts, and open live-tail streams                                                                      |
+| Route                  | Accepts                                                                                                                                     |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/traces`      | OTLP `ExportTraceServiceRequest` as `application/x-protobuf` or `application/json`, optional `gzip`/`zstd`/`deflate`; JSON arrays           |
+| `POST /v1/logs`        | OTLP `ExportLogsServiceRequest` (same encodings); log records keep their `trace_id` for trace correlation                                   |
+| `POST /v1/rum`         | `@lumen-pulse/web` `RumCollector` batches (any content type, so `navigator.sendBeacon` needs no CORS preflight)                             |
+| `GET /api/spans?q=`    | Pipe-filter DSL span search; `from`/`to` (epoch ms), `minUs`/`maxUs` (µs), and `sort=newest\|slowest` narrow it                             |
+| `GET /api/logs?q=`     | Pipe-filter DSL log search; text terms use FTS5 phrases                                                                                     |
+| `GET /api/traces/{id}` | One trace's spans and correlated logs                                                                                                       |
+| `GET /api/rollups`     | 10s p50/p95/max buckets; `service`, `sinceMs`, and `combined=true` (all services merged) parameters                                         |
+| `GET /api/heatmap?q=`  | Span counts per time column × log latency row (8 per doubling) with each column's slowest exemplars; `from`, `to`, `columns`                |
+| `GET /api/tail?q=`     | Server-Sent Events live tail of spans and logs matching the DSL as they commit; `kind=spans\|logs` narrows it; resumes from `Last-Event-ID` |
+| `GET /api/stats`       | Stored span, log, and RUM counts, and open live-tail streams                                                                                |
+| `/api/session`         | `GET` whether `--read-token` sign-in is needed; `POST {"token": …}` signs the console in; `DELETE` signs out                                |
 
 Ingestion answers with OTLP responses (`partialSuccess` when spans with invalid IDs are rejected) and `google.rpc.Status` errors, and allows cross-origin browser exporters. See [docs/design.md](docs/design.md#6-otlphttp-ingestion) for the field mapping.
 
+## Latency heatmap
+
+The console's latency heatmap (`@lumen-ticks/core` on WebGPU, falling back to WebGL2) plots span counts by time and log latency for the current query. Drag over a region to zoom into it and list its slowest spans: when the selection holds an outlier cluster, its slowest trace was prefetched with the heatmap's exemplars and its waterfall opens with the release, within one frame (the console shows the measured time). See [docs/design.md](docs/design.md#10-latency-heatmap-get-apiheatmap).
+
 ## Performance gates
 
-`mise run bench` (also a CI job) builds in release mode and fails when a [design gate](docs/design.md#5-measurement-gates) is missed: batch span ingestion, FTS5 + service log query p95 on 1M rows, live tail p99 latency at 2,000 events/sec, and idle server RSS. The browser SDK size gate runs in `mise run check:js`.
+`mise run bench` (also a CI job) builds in release mode and fails when a [design gate](docs/design.md#5-measurement-gates) is missed: batch span ingestion, FTS5 + service log query p95 on 1M rows, `/api/heatmap` p95 over 1M spans, live tail p99 latency at 2,000 events/sec, and idle server RSS. The browser SDK size gate runs in `mise run check:js`.
 
 `mise run e2e:sdk` (CI job `SDK interop`, needs Go) exports a three-level trace and span-correlated logs with the official Node.js, Go, and Rust OpenTelemetry SDKs (Protobuf and JSON; none, gzip, and zstd compression) to a real server and checks the stored trace tree, the DSL search endpoints, and a live-tail subscription.
 

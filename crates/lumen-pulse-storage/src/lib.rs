@@ -5,12 +5,16 @@ use flate2::read::ZlibDecoder;
 use flate2::{Compress, Compression, FlushCompress, Status};
 use lumen_pulse_query::{ParsedQuery, QueryParseError, SqlParam};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 pub const ROLLUP_BUCKET_MS: i64 = 10_000;
+/// `PRAGMA user_version` of the current schema. Version 0 is either a fresh database or the
+/// pre-versioning layout (spans keyed by `span_id` alone, whole-millisecond durations), which
+/// [`PulseStore::open`] migrates in place.
+pub const SCHEMA_VERSION: i64 = 2;
 /// Service name reported by [`PulseStore::compute_combined_rollups`] buckets.
 pub const ALL_SERVICES: &str = "*";
 
@@ -24,11 +28,19 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("query error: {0}")]
     Query(#[from] QueryParseError),
+    #[error(
+        "database schema version {found} is newer than this lumen-pulse supports ({SCHEMA_VERSION})"
+    )]
+    UnsupportedSchema { found: i64 },
 }
 
-/// A stored span. Serialized as camelCase JSON (the `/api/*` and `@lumen-pulse/web` contract);
-/// snake_case keys are still accepted on input for the native `/v1/traces` array format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A stored span, identified by `(trace_id, span_id)`. Serialized as camelCase JSON (the
+/// `/api/*` and `@lumen-pulse/web` contract); snake_case keys are still accepted on input for the
+/// native `/v1/traces` array format.
+///
+/// `duration_ms` is fractional and stored with microsecond precision, so a 400 µs span reads
+/// back as `0.4`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpanRecord {
     #[serde(alias = "trace_id")]
@@ -43,9 +55,31 @@ pub struct SpanRecord {
     #[serde(alias = "started_at_ms")]
     pub started_at_ms: i64,
     #[serde(alias = "duration_ms")]
-    pub duration_ms: u32,
+    pub duration_ms: f64,
     #[serde(default = "empty_object")]
     pub attributes: Value,
+}
+
+impl SpanRecord {
+    /// The stored duration in whole microseconds (negative or non-finite durations count as 0).
+    pub fn duration_us(&self) -> u64 {
+        ms_to_us(self.duration_ms)
+    }
+}
+
+/// Rounds fractional milliseconds to whole microseconds, clamping negatives and NaN to 0.
+pub fn ms_to_us(ms: f64) -> u64 {
+    if ms.is_finite() && ms > 0.0 {
+        // Float-to-int `as` saturates, so absurdly large durations clamp to `u64::MAX`.
+        (ms * 1_000.0).round() as u64
+    } else {
+        0
+    }
+}
+
+/// Microseconds as fractional milliseconds.
+pub fn us_to_ms(us: u64) -> f64 {
+    us as f64 / 1_000.0
 }
 
 /// A stored log record whose `body` is indexed by the `logs_fts` FTS5 table.
@@ -77,7 +111,7 @@ pub struct RumBeacon {
 }
 
 /// All spans of one trace plus the logs correlated to it by `trace_id`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceDetail {
     pub trace_id: String,
@@ -109,16 +143,18 @@ fn empty_object() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One 10-second latency bucket. Percentiles are fractional milliseconds computed from
+/// microsecond durations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LatencyRollupBucket {
     pub bucket_start_ms: i64,
     pub service: String,
     pub total_count: u64,
     pub error_count: u64,
-    pub p50_ms: u32,
-    pub p95_ms: u32,
-    pub max_ms: u32,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
 }
 
 pub struct PulseStore {
@@ -128,15 +164,30 @@ pub struct PulseStore {
     deflate: AttrCompressor,
 }
 
+/// Spans are keyed by `(trace_id, span_id)`: span ids are only unique within a trace. The
+/// primary key's `trace_id` prefix also serves `get_trace`.
+const SPANS_DDL_V2: &str = "CREATE TABLE IF NOT EXISTS spans_v2 (
+                 trace_id TEXT NOT NULL,
+                 span_id TEXT NOT NULL,
+                 parent_span_id TEXT,
+                 service TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 started_at_ms INTEGER NOT NULL,
+                 duration_us INTEGER NOT NULL,
+                 attrs_deflate BLOB NOT NULL,
+                 PRIMARY KEY (trace_id, span_id)
+             );";
+
 const SPAN_COLUMNS: &str = "trace_id, span_id, parent_span_id, service, name, status,
-                    started_at_ms, duration_ms, attrs_deflate";
+                    started_at_ms, duration_us, attrs_deflate";
 const LOG_COLUMNS: &str =
     "l.timestamp_ms, l.service, l.severity, l.trace_id, l.body, l.attrs_deflate";
 
 impl PulseStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
-        let store = Self {
+        let mut store = Self {
             conn,
             deflate: AttrCompressor::new(),
         };
@@ -146,7 +197,7 @@ impl PulseStore {
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        let store = Self {
+        let mut store = Self {
             conn,
             deflate: AttrCompressor::new(),
         };
@@ -154,26 +205,46 @@ impl PulseStore {
         Ok(store)
     }
 
-    fn init_schema(&self) -> Result<(), StorageError> {
+    fn init_schema(&mut self) -> Result<(), StorageError> {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
-
-             CREATE TABLE IF NOT EXISTS spans (
-                 span_id TEXT PRIMARY KEY,
-                 trace_id TEXT NOT NULL,
-                 parent_span_id TEXT,
-                 service TEXT NOT NULL,
-                 name TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 started_at_ms INTEGER NOT NULL,
-                 duration_ms INTEGER NOT NULL,
-                 attrs_deflate BLOB NOT NULL
-             );
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        // IMMEDIATE takes the write lock up front, so two processes opening the same v0
+        // database cannot both decide to migrate it.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StorageError::UnsupportedSchema { found: version });
+        }
+        let legacy_spans = version == 0
+            && tx
+                .prepare("SELECT 1 FROM pragma_table_info('spans') WHERE name = 'duration_ms'")?
+                .exists([])?;
+        if legacy_spans {
+            // v0 keyed spans by `span_id` alone (so two traces reusing a span id overwrote each
+            // other) and stored whole milliseconds. Rebuild under the composite key; legacy
+            // durations keep their millisecond precision.
+            tx.execute_batch(&format!(
+                "{SPANS_DDL_V2}
+                 INSERT INTO spans_v2 (trace_id, span_id, parent_span_id, service, name, status,
+                                       started_at_ms, duration_us, attrs_deflate)
+                 SELECT trace_id, span_id, parent_span_id, service, name, status,
+                        started_at_ms, MAX(duration_ms, 0) * 1000, attrs_deflate
+                 FROM spans;
+                 DROP TABLE spans;
+                 ALTER TABLE spans_v2 RENAME TO spans;"
+            ))?;
+        } else {
+            tx.execute_batch(&SPANS_DDL_V2.replace("spans_v2", "spans"))?;
+        }
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_spans_trace;
              CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms DESC);
-             CREATE INDEX IF NOT EXISTS idx_spans_service_status ON spans(service, status, duration_ms);
-             CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, started_at_ms);
+             CREATE INDEX IF NOT EXISTS idx_spans_service_status ON spans(service, status, duration_us);
 
              CREATE TABLE IF NOT EXISTS logs (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -203,7 +274,16 @@ impl PulseStore {
              );
              CREATE INDEX IF NOT EXISTS idx_rum_time ON rum_events(timestamp_ms);",
         )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// The database's `PRAGMA user_version`.
+    pub fn schema_version(&self) -> Result<i64, StorageError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
     pub fn ingest_spans(&mut self, spans: &[SpanRecord]) -> Result<usize, StorageError> {
@@ -211,21 +291,21 @@ impl PulseStore {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO spans (
-                    span_id, trace_id, parent_span_id, service, name, status,
-                    started_at_ms, duration_ms, attrs_deflate
+                    trace_id, span_id, parent_span_id, service, name, status,
+                    started_at_ms, duration_us, attrs_deflate
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for span in spans {
                 let compressed = self.deflate.compress_json(&span.attributes)?;
                 stmt.execute(params![
-                    span.span_id,
                     span.trace_id,
+                    span.span_id,
                     span.parent_span_id,
                     span.service,
                     span.name,
                     span.status,
                     span.started_at_ms,
-                    span.duration_ms,
+                    i64::try_from(span.duration_us()).unwrap_or(i64::MAX),
                     compressed,
                 ])?;
             }
@@ -386,11 +466,11 @@ impl PulseStore {
         let mut stmt = self.conn.prepare_cached(
             "SELECT (started_at_ms / ?1) * ?1 AS bucket,
                     CASE WHEN ?4 THEN ?5 ELSE service END AS svc,
-                    status, duration_ms
+                    status, duration_us
              FROM spans
              WHERE (?2 IS NULL OR service = ?2)
                AND (?3 IS NULL OR started_at_ms >= ?3)
-             ORDER BY bucket ASC, svc ASC, duration_ms ASC",
+             ORDER BY bucket ASC, svc ASC, duration_us ASC",
         )?;
         let rows = stmt.query_map(
             params![
@@ -405,18 +485,18 @@ impl PulseStore {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, u32>(3)?,
+                    r.get::<_, i64>(3)?,
                 ))
             },
         )?;
 
         let mut buckets: Vec<LatencyRollupBucket> = Vec::new();
         let mut current_key: Option<(i64, String)> = None;
-        let mut durations: Vec<u32> = Vec::new();
+        let mut durations: Vec<u64> = Vec::new();
         let mut errors = 0_u64;
 
         for row in rows {
-            let (bucket, service, status, duration_ms) = row?;
+            let (bucket, service, status, duration_us) = row?;
             let key = (bucket, service);
             if current_key.as_ref() != Some(&key) {
                 if let Some((prev_bucket, prev_service)) = current_key.take() {
@@ -434,7 +514,7 @@ impl PulseStore {
             if status == "error" {
                 errors += 1;
             }
-            durations.push(duration_ms);
+            durations.push(u64::try_from(duration_us).unwrap_or(0));
         }
         if let Some((prev_bucket, prev_service)) = current_key {
             buckets.push(summarize_bucket(
@@ -498,7 +578,7 @@ struct SpanRow {
     name: String,
     status: String,
     started_at_ms: i64,
-    duration_ms: u32,
+    duration_us: i64,
     attrs: Vec<u8>,
 }
 
@@ -512,7 +592,7 @@ impl SpanRow {
             name: self.name,
             status: self.status,
             started_at_ms: self.started_at_ms,
-            duration_ms: self.duration_ms,
+            duration_ms: us_to_ms(u64::try_from(self.duration_us).unwrap_or(0)),
             attributes: decompress_json(&self.attrs)?,
         })
     }
@@ -527,7 +607,7 @@ fn read_span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SpanRow> {
         name: r.get(4)?,
         status: r.get(5)?,
         started_at_ms: r.get(6)?,
-        duration_ms: r.get(7)?,
+        duration_us: r.get(7)?,
         attrs: r.get(8)?,
     })
 }
@@ -566,7 +646,7 @@ fn read_log_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LogRow> {
 }
 
 /// Nearest-rank percentile: the smallest value with at least `pct`% of samples at or below it.
-fn nearest_rank(sorted: &[u32], pct: usize) -> u32 {
+fn nearest_rank(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
@@ -577,17 +657,17 @@ fn nearest_rank(sorted: &[u32], pct: usize) -> u32 {
 fn summarize_bucket(
     bucket_start_ms: i64,
     service: String,
-    sorted_durations: &[u32],
+    sorted_durations_us: &[u64],
     error_count: u64,
 ) -> LatencyRollupBucket {
     LatencyRollupBucket {
         bucket_start_ms,
         service,
-        total_count: sorted_durations.len() as u64,
+        total_count: sorted_durations_us.len() as u64,
         error_count,
-        p50_ms: nearest_rank(sorted_durations, 50),
-        p95_ms: nearest_rank(sorted_durations, 95),
-        max_ms: sorted_durations.last().copied().unwrap_or(0),
+        p50_ms: us_to_ms(nearest_rank(sorted_durations_us, 50)),
+        p95_ms: us_to_ms(nearest_rank(sorted_durations_us, 95)),
+        max_ms: us_to_ms(sorted_durations_us.last().copied().unwrap_or(0)),
     }
 }
 
@@ -599,6 +679,40 @@ fn to_rusqlite_values(params: &[SqlParam]) -> Vec<SqlValue> {
             SqlParam::Int(i) => SqlValue::Integer(*i),
         })
         .collect()
+}
+
+/// Tokenizes text exactly as the `logs_fts` table does (FTS5's default `unicode61` tokenizer:
+/// case folding, diacritic removal, Unicode categories) by letting SQLite do it: the text is
+/// inserted into a scratch FTS5 table inside a transaction that is rolled back, and its token
+/// instances are read back through `fts5vocab`. The live tail uses this so its in-memory phrase
+/// matching selects exactly what FTS5 `MATCH` selects.
+pub struct FtsTokenizer {
+    conn: Connection,
+}
+
+impl FtsTokenizer {
+    pub fn new() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        // Same tokenizer configuration as `logs_fts` (the FTS5 default).
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE scratch USING fts5(body);
+             CREATE VIRTUAL TABLE scratch_tokens USING fts5vocab(scratch, 'instance');",
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// The token sequence FTS5 indexes for `text` (and searches for, as a phrase).
+    pub fn tokenize(&mut self, text: &str) -> Result<Vec<String>, StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("INSERT INTO scratch (rowid, body) VALUES (1, ?1)", [text])?;
+        let tokens = tx
+            .prepare_cached("SELECT term FROM scratch_tokens ORDER BY offset")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        // Dropping the transaction rolls the insert back, so the table stays empty.
+        drop(tx);
+        Ok(tokens)
+    }
 }
 
 /// zlib (RFC 1950) attribute codec with a reusable deflate state and scratch buffer.

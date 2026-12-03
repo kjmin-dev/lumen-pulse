@@ -1,6 +1,7 @@
 mod bench;
 mod seed;
 mod server;
+mod tail;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -70,6 +71,9 @@ enum Command {
         /// Skip the idle-RSS gate (which spawns `lumen-pulse serve`).
         #[arg(long)]
         skip_rss: bool,
+        /// Seconds of 2,000 events/sec live-tail load (0 skips the live-tail gate).
+        #[arg(long, default_value_t = 5)]
+        tail_seconds: u64,
     },
 }
 
@@ -133,6 +137,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             log_rows,
             fts_queries,
             skip_rss,
+            tail_seconds,
         } => {
             if cfg!(debug_assertions) {
                 eprintln!(
@@ -144,6 +149,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 log_rows: log_rows.max(1),
                 fts_queries: fts_queries.max(1),
                 measure_rss: !skip_rss,
+                tail_seconds,
             })?;
             if !passed {
                 return Ok(ExitCode::FAILURE);

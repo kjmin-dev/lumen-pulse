@@ -1,8 +1,8 @@
 //! OTLP/HTTP request decoding for Lumen Pulse.
 //!
 //! Turns the body of a `POST /v1/traces` or `POST /v1/logs` request — binary Protobuf
-//! (`application/x-protobuf`) or OTLP/JSON (`application/json`), optionally `gzip`/`deflate`
-//! compressed — into [`lumen_pulse_storage`] records, and encodes the matching OTLP responses.
+//! (`application/x-protobuf`) or OTLP/JSON (`application/json`), optionally `gzip`, `deflate`
+//! or `zstd` compressed — into [`lumen_pulse_storage`] records, and encodes the matching OTLP responses.
 //! This crate performs no I/O beyond in-memory decompression and depends on neither HTTP nor
 //! SQLite.
 
@@ -15,6 +15,7 @@ use std::io::Read;
 
 use flate2::read::{GzDecoder, ZlibDecoder};
 use prost::Message;
+use ruzstd::decoding::StreamingDecoder;
 use thiserror::Error;
 
 pub use convert::{
@@ -68,7 +69,7 @@ impl Encoding {
 
 #[derive(Debug, Error)]
 pub enum OtlpError {
-    #[error("unsupported content-encoding `{0}` (expected gzip, deflate, or identity)")]
+    #[error("unsupported content-encoding `{0}` (expected gzip, zstd, deflate, or identity)")]
     UnsupportedContentEncoding(String),
     #[error("decompressed payload exceeds {limit} bytes")]
     PayloadTooLarge { limit: usize },
@@ -94,7 +95,11 @@ impl OtlpError {
     }
 }
 
-/// Undoes `Content-Encoding`, refusing to inflate past `limit` bytes (zip-bomb guard).
+/// Smallest zstd window accepted regardless of `limit`: 8 MiB covers every standard level.
+const MIN_ZSTD_WINDOW: u64 = 8 << 20;
+
+/// Undoes `Content-Encoding` (`gzip`, `zstd`, `deflate`), refusing to inflate past `limit`
+/// bytes (zip-bomb guard).
 pub fn decompress<'a>(
     body: &'a [u8],
     content_encoding: Option<&str>,
@@ -110,6 +115,7 @@ pub fn decompress<'a>(
         }
         "gzip" | "x-gzip" => ("gzip", Box::new(GzDecoder::new(body))),
         "deflate" => ("deflate", Box::new(ZlibDecoder::new(body))),
+        "zstd" => return zstd_decode(body, limit).map(Cow::Owned),
         other => return Err(OtlpError::UnsupportedContentEncoding(other.to_owned())),
     };
     let mut out = Vec::new();
@@ -124,6 +130,52 @@ pub fn decompress<'a>(
         return Err(OtlpError::PayloadTooLarge { limit });
     }
     Ok(Cow::Owned(out))
+}
+
+/// Decodes every zstd frame in `body` (concatenated frames decode to the concatenation of their
+/// contents; skippable frames are skipped), stopping as soon as the output exceeds `limit`.
+/// Frames may not declare a window larger than `max(limit, 8 MiB)`, so a hostile header cannot
+/// force a large allocation.
+fn zstd_decode(body: &[u8], limit: usize) -> Result<Vec<u8>, OtlpError> {
+    let invalid = |source: std::io::Error| OtlpError::Decompress {
+        encoding: "zstd",
+        source,
+    };
+    let max_window = (limit as u64).max(MIN_ZSTD_WINDOW);
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        // RFC 8878 §3.1.2: magic 0x184D2A5? (little-endian), u32 LE size, then that many bytes.
+        if let [0x50..=0x5F, 0x2A, 0x4D, 0x18, a, b, c, d, after @ ..] = rest {
+            let size = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+            let Some(next) = after.get(size..) else {
+                return Err(invalid(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated skippable frame",
+                )));
+            };
+            rest = next;
+            if rest.is_empty() {
+                return Ok(out);
+            }
+            continue;
+        }
+        let mut frame = StreamingDecoder::new_with_max_window_size(rest, max_window)
+            .map_err(|err| invalid(std::io::Error::other(err)))?;
+        let budget = (limit + 1).saturating_sub(out.len()) as u64;
+        frame
+            .by_ref()
+            .take(budget)
+            .read_to_end(&mut out)
+            .map_err(invalid)?;
+        if out.len() > limit {
+            return Err(OtlpError::PayloadTooLarge { limit });
+        }
+        rest = frame.into_inner();
+        if rest.is_empty() {
+            return Ok(out);
+        }
+    }
 }
 
 pub fn decode_trace_request(

@@ -1,6 +1,7 @@
 import { parseFilterDsl } from '@lumen-pulse/web';
 import { useMemo, useState } from 'react';
 import { fetchLogs, fetchRollups, fetchSpans, fetchStats } from './api.js';
+import { LiveTail } from './LiveTail.js';
 import { RollupChart } from './RollupChart.js';
 import { TraceWaterfall } from './TraceWaterfall.js';
 import { useDebounced, useResource, useTicker } from './useResource.js';
@@ -30,6 +31,7 @@ export function App() {
   const [dsl, setDsl] = useState('service:checkout status:error');
   const [windowMs, setWindowMs] = useState<number>(WINDOWS[1].ms);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [liveTail, setLiveTail] = useState(true);
   const [selectedTrace, setSelectedTrace] = useState<string | null>(null);
 
   const query = useDebounced(dsl.trim(), 350);
@@ -93,7 +95,8 @@ export function App() {
         </div>
         <p className="font-mono text-[11px] text-zinc-500">
           Spans match <code>service:</code> <code>status:</code> <code>duration:</code> and name
-          text; logs match <code>service:</code> <code>level:</code> and FTS5 phrases.
+          text; logs match <code>service:</code> <code>level:</code> and FTS5 phrases. The live tail
+          applies the same predicates to records as they arrive.
         </p>
       </header>
 
@@ -117,6 +120,13 @@ export function App() {
         )}
       </section>
 
+      <LiveTail
+        query={query}
+        enabled={liveTail}
+        onToggle={setLiveTail}
+        onSelectTrace={setSelectedTrace}
+      />
+
       {selectedTrace && (
         <TraceWaterfall
           key={selectedTrace}
@@ -134,7 +144,8 @@ export function App() {
           {spans.data?.map((span) => (
             <button
               type="button"
-              key={span.spanId}
+              // Span ids are only unique within a trace.
+              key={`${span.traceId}:${span.spanId}`}
               onClick={() => setSelectedTrace(span.traceId)}
               className={`block w-full rounded-lg border px-3 py-2 text-left text-sm hover:border-violet-600 ${
                 selectedTrace === span.traceId

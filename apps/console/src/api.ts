@@ -20,6 +20,7 @@ export interface SpanRecord {
   readonly name: string;
   readonly status: string;
   readonly startedAtMs: number;
+  /** Fractional milliseconds with microsecond precision. */
   readonly durationMs: number;
   readonly attributes: Attributes;
 }
@@ -44,6 +45,8 @@ export interface StoreStats {
   readonly spans: number;
   readonly logs: number;
   readonly rumEvents: number;
+  /** Open `/api/tail` streams. */
+  readonly tailSubscribers: number;
 }
 
 export class ApiError extends Error {

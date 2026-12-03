@@ -11,7 +11,7 @@ fn span(trace_id: &str, span_id: &str, parent: Option<&str>, started_at_ms: i64)
         name: "POST /charge".to_owned(),
         status: "ok".to_owned(),
         started_at_ms,
-        duration_ms: 10,
+        duration_ms: 10.0,
         attributes: json!({}),
     }
 }
@@ -40,7 +40,7 @@ fn stores_spans_fts5_logs_and_computes_percentiles() {
                 name: "POST /charge".to_owned(),
                 status: "ok".to_owned(),
                 started_at_ms: 1_764_590_001_000,
-                duration_ms: 45,
+                duration_ms: 45.0,
                 attributes: json!({"http.status_code": 200}),
             },
             SpanRecord {
@@ -51,7 +51,7 @@ fn stores_spans_fts5_logs_and_computes_percentiles() {
                 name: "POST /charge".to_owned(),
                 status: "error".to_owned(),
                 started_at_ms: 1_764_590_004_000,
-                duration_ms: 380,
+                duration_ms: 380.0,
                 attributes: json!({"http.status_code": 504}),
             },
         ])
@@ -98,9 +98,12 @@ fn stores_spans_fts5_logs_and_computes_percentiles() {
     assert_eq!(rollups.len(), 1);
     assert_eq!(rollups[0].total_count, 2);
     assert_eq!(rollups[0].error_count, 1);
-    assert_eq!(rollups[0].p50_ms, 45);
-    assert_eq!(rollups[0].p95_ms, 380, "p95 of two spans is the slower one");
-    assert_eq!(rollups[0].max_ms, 380);
+    assert_eq!(rollups[0].p50_ms, 45.0);
+    assert_eq!(
+        rollups[0].p95_ms, 380.0,
+        "p95 of two spans is the slower one"
+    );
+    assert_eq!(rollups[0].max_ms, 380.0);
 }
 
 #[test]
@@ -116,16 +119,16 @@ fn rollup_percentiles_use_nearest_rank_per_bucket_and_service() {
                 None,
                 base + i64::from((d * 37) % 100) * 10,
             );
-            s.duration_ms = (d * 61) % 100 + 1;
+            s.duration_ms = f64::from((d * 61) % 100 + 1);
             s
         })
         .collect();
     let mut other = span("t", "b1", None, base + 500);
     other.service = "catalog".to_owned();
-    other.duration_ms = 7;
+    other.duration_ms = 7.0;
     spans.push(other);
     let mut next_bucket = span("t", "c1", None, base + ROLLUP_BUCKET_MS);
-    next_bucket.duration_ms = 3;
+    next_bucket.duration_ms = 3.0;
     next_bucket.status = "error".to_owned();
     spans.push(next_bucket);
     store.ingest_spans(&spans).expect("ingest");
@@ -138,7 +141,7 @@ fn rollup_percentiles_use_nearest_rank_per_bucket_and_service() {
         (first.bucket_start_ms, first.service.as_str()),
         (base, "catalog")
     );
-    assert_eq!((first.p50_ms, first.p95_ms, first.max_ms), (7, 7, 7));
+    assert_eq!((first.p50_ms, first.p95_ms, first.max_ms), (7.0, 7.0, 7.0));
 
     let checkout = &rollups[1];
     assert_eq!(checkout.service, "checkout");
@@ -146,7 +149,7 @@ fn rollup_percentiles_use_nearest_rank_per_bucket_and_service() {
     assert_eq!(checkout.error_count, 0);
     assert_eq!(
         (checkout.p50_ms, checkout.p95_ms, checkout.max_ms),
-        (50, 95, 100)
+        (50.0, 95.0, 100.0)
     );
 
     let later = &rollups[2];
@@ -163,7 +166,7 @@ fn rollup_percentiles_use_nearest_rank_per_bucket_and_service() {
     assert_eq!(combined[0].total_count, 101);
     assert_eq!(
         (combined[0].p50_ms, combined[0].p95_ms, combined[0].max_ms),
-        (50, 95, 100)
+        (50.0, 95.0, 100.0)
     );
     assert_eq!(combined[1].error_count, 1);
 
@@ -180,7 +183,7 @@ fn nearest_rank_edges() {
     assert_eq!(nearest_rank(&[9], 50), 9);
     assert_eq!(nearest_rank(&[1, 2], 50), 1);
     assert_eq!(nearest_rank(&[1, 2], 95), 2);
-    let twenty: Vec<u32> = (1..=20).collect();
+    let twenty: Vec<u64> = (1..=20).collect();
     assert_eq!(nearest_rank(&twenty, 95), 19);
     assert_eq!(nearest_rank(&twenty, 100), 20);
 }
@@ -300,8 +303,8 @@ fn json_contract_is_camel_case_and_accepts_snake_case_input() {
     .expect("rum beacons");
     assert_eq!(beacons[1].error_message.as_deref(), Some("boom"));
 
-    let rollup =
-        serde_json::to_value(summarize_bucket(0, "s".to_owned(), &[1, 2], 0)).expect("rollup json");
+    let rollup = serde_json::to_value(summarize_bucket(0, "s".to_owned(), &[1_000, 2_000], 0))
+        .expect("rollup json");
     for key in [
         "bucketStartMs",
         "service",
@@ -350,5 +353,343 @@ fn attribute_codec_round_trips_and_reuses_state() {
         let blob = codec.compress_json(&value).expect("compress");
         assert_eq!(&blob[..1], &[0x78], "zlib header");
         assert_eq!(decompress_json(&blob).expect("decompress"), value);
+    }
+}
+
+#[test]
+fn spans_are_keyed_by_trace_and_span_id() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    // Span ids are only unique within a trace: the same id in two traces is two spans.
+    store
+        .ingest_spans(&[
+            span("trace-a", "s1", None, 1),
+            span("trace-b", "s1", None, 2),
+        ])
+        .expect("ingest");
+    assert_eq!(store.counts().expect("counts").0, 2);
+    assert_eq!(store.get_trace("trace-a").expect("a").spans.len(), 1);
+    assert_eq!(store.get_trace("trace-b").expect("b").spans.len(), 1);
+
+    // Re-sending a span (e.g. an exporter retry) replaces it instead of duplicating it.
+    let mut retried = span("trace-a", "s1", None, 1);
+    retried.status = "error".to_owned();
+    store.ingest_spans(&[retried]).expect("retry");
+    assert_eq!(store.counts().expect("counts").0, 2);
+    assert_eq!(
+        store.get_trace("trace-a").expect("a").spans[0].status,
+        "error"
+    );
+}
+
+#[test]
+fn durations_keep_microsecond_precision() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    let mut fast = span("t", "fast", None, 1_000);
+    fast.duration_ms = 0.4;
+    let mut odd = span("t", "odd", None, 1_001);
+    odd.duration_ms = 12.345_6; // rounds to 12.346 ms (12_346 µs)
+    let mut negative = span("t", "neg", None, 1_002);
+    negative.duration_ms = -5.0;
+    store.ingest_spans(&[fast, odd, negative]).expect("ingest");
+
+    let by_id = |id: &str| {
+        store
+            .get_trace("t")
+            .expect("trace")
+            .spans
+            .into_iter()
+            .find(|s| s.span_id == id)
+            .expect("span")
+            .duration_ms
+    };
+    assert!((by_id("fast") - 0.4).abs() < f64::EPSILON);
+    assert!((by_id("odd") - 12.346).abs() < 1e-9);
+    assert!(by_id("neg").abs() < f64::EPSILON);
+
+    let sub_ms: Vec<_> = store
+        .query_spans("duration:<1ms")
+        .expect("query")
+        .into_iter()
+        .map(|s| s.span_id)
+        .collect();
+    assert_eq!(sub_ms, ["neg", "fast"]);
+
+    let rollup = &store.compute_latency_rollups(None, None).expect("rollups")[0];
+    assert!((rollup.p50_ms - 0.4).abs() < f64::EPSILON);
+    assert!((rollup.max_ms - 12.346).abs() < 1e-9);
+    assert_eq!(serde_json::to_value(rollup).expect("json")["p50Ms"], 0.4);
+}
+
+#[test]
+fn span_name_terms_match_like_wildcards_literally() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    let mut literal = span("t", "literal", None, 1);
+    literal.name = "cache 50% full".to_owned();
+    let mut wildcard_bait = span("t", "bait", None, 2);
+    wildcard_bait.name = "cache 500 full".to_owned();
+    store
+        .ingest_spans(&[literal, wildcard_bait])
+        .expect("ingest");
+    let hits = store.query_spans("50%").expect("query");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].span_id, "literal");
+}
+
+#[test]
+fn migrates_v0_databases_in_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("legacy.db");
+    {
+        let conn = Connection::open(&path).expect("legacy db");
+        conn.execute_batch(
+            "CREATE TABLE spans (
+                 span_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_span_id TEXT,
+                 service TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL,
+                 started_at_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+                 attrs_deflate BLOB NOT NULL);
+             CREATE INDEX idx_spans_time ON spans(started_at_ms DESC);
+             CREATE INDEX idx_spans_service_status ON spans(service, status, duration_ms);
+             CREATE INDEX idx_spans_trace ON spans(trace_id, started_at_ms);
+             CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL,
+                 service TEXT NOT NULL, severity TEXT NOT NULL, trace_id TEXT, body TEXT NOT NULL,
+                 attrs_deflate BLOB NOT NULL);
+             CREATE VIRTUAL TABLE logs_fts USING fts5(body, content='logs', content_rowid='id');",
+        )
+        .expect("legacy schema");
+        let attrs = AttrCompressor::new()
+            .compress_json(&json!({"http.status_code": 504}))
+            .expect("attrs");
+        conn.execute(
+            "INSERT INTO spans VALUES ('s1', 't1', NULL, 'checkout', 'POST /charge', 'error', 5, 412, ?1)",
+            params![attrs],
+        )
+        .expect("legacy span");
+        conn.execute(
+            "INSERT INTO logs VALUES (1, 6, 'checkout', 'ERROR', 't1', 'legacy needle', ?1)",
+            params![attrs],
+        )
+        .expect("legacy log");
+        conn.execute(
+            "INSERT INTO logs_fts (rowid, body) VALUES (1, 'legacy needle')",
+            [],
+        )
+        .expect("legacy fts");
+    }
+
+    let mut store = PulseStore::open(&path).expect("migrate");
+    assert_eq!(store.schema_version().expect("version"), SCHEMA_VERSION);
+    let trace = store.get_trace("t1").expect("trace");
+    assert_eq!(trace.spans.len(), 1);
+    assert!((trace.spans[0].duration_ms - 412.0).abs() < f64::EPSILON);
+    assert_eq!(trace.spans[0].attributes["http.status_code"], 504);
+    assert_eq!(store.query_spans("duration:>=412ms").expect("dsl").len(), 1);
+    assert_eq!(store.query_logs_dsl("needle").expect("fts").len(), 1);
+
+    // The composite key is in force after migration.
+    store
+        .ingest_spans(&[span("t2", "s1", None, 7)])
+        .expect("same span id, other trace");
+    assert_eq!(store.counts().expect("counts").0, 2);
+    drop(store);
+
+    // Reopening a migrated database is a no-op.
+    let reopened = PulseStore::open(&path).expect("reopen");
+    assert_eq!(reopened.counts().expect("counts"), (2, 1, 0));
+}
+
+#[test]
+fn refuses_databases_from_a_newer_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("future.db");
+    Connection::open(&path)
+        .expect("db")
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .expect("version");
+    assert!(matches!(
+        PulseStore::open(&path),
+        Err(StorageError::UnsupportedSchema { found }) if found == SCHEMA_VERSION + 1
+    ));
+}
+
+/// The live tail evaluates log predicates in memory with [`FtsTokenizer`]; they must select
+/// exactly the rows the FTS5-backed `/api/logs` query returns, including Unicode edge cases.
+#[test]
+fn in_memory_log_matching_agrees_with_fts5() {
+    let bodies = [
+        "upstream gateway deadline exceeded on stripe",
+        "Deadline-Exceeded: retrying",
+        "deadline_exceeded",
+        "the deadline was exceeded",
+        "Café au lait served",
+        "CAFE closed",
+        "Ørsted wind farm",
+        "straße gesperrt",
+        "결제 실패 deadline",
+        "결제실패",
+        "user 42 logged in",
+        "user42 logged in",
+        "100% done",
+        "!!! alert !!!",
+        "naïve résumé",
+        "Dvořák symphony",
+        "ę ǫ ŀ",
+        "İstanbul office",
+        "ΣΟΦΟΣ wisdom",
+        "a\u{301}b combining",
+        "\u{E000}x private use",
+        "",
+    ];
+    let severities = ["INFO", "WARN", "ERROR"];
+    let mut store = PulseStore::open_in_memory().expect("open");
+    let logs: Vec<LogRecord> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, body)| LogRecord {
+            timestamp_ms: i as i64,
+            service: if i % 2 == 0 { "checkout" } else { "auth" }.to_owned(),
+            severity: severities[i % severities.len()].to_owned(),
+            trace_id: None,
+            body: (*body).to_owned(),
+            attributes: json!({}),
+        })
+        .collect();
+    store.ingest_logs(&logs).expect("ingest");
+    let mut tokenizer = FtsTokenizer::new().expect("tokenizer");
+    let mut tokenize = |text: &str| tokenizer.tokenize(text).expect("tokenize");
+    let body_tokens: Vec<Vec<String>> = logs.iter().map(|l| tokenize(&l.body)).collect();
+
+    let queries = [
+        "deadline",
+        r#""deadline exceeded""#,
+        "DEADLINE exceeded",
+        r#""exceeded deadline""#,
+        "cafe",
+        "café",
+        "orsted",
+        "ørsted",
+        "strasse",
+        "straße",
+        "결제",
+        "결제실패",
+        "42",
+        "user",
+        "100",
+        r#""!!!""#,
+        "alert",
+        "naive resume",
+        "dvorak",
+        "e",
+        "o",
+        "istanbul",
+        "σοφος",
+        "ςοφοσ",
+        "ab",
+        "a",
+        "x",
+        "service:checkout deadline",
+        "level:warn",
+        "level:error service:auth",
+        "",
+    ];
+    for dsl in queries {
+        let parsed = lumen_pulse_query::parse_query(dsl).expect("parse");
+        let mut via_fts: Vec<String> = store
+            .query_logs(&parsed)
+            .expect("fts query")
+            .into_iter()
+            .map(|l| l.body)
+            .collect();
+        via_fts.sort();
+        let phrases = parsed.log_phrases(&mut tokenize);
+        let mut in_memory: Vec<String> = logs
+            .iter()
+            .zip(&body_tokens)
+            .filter(|(l, tokens)| {
+                parsed.matches_log_fields(&l.service, &l.severity) && phrases.matches(tokens)
+            })
+            .map(|(l, _)| l.body.clone())
+            .collect();
+        in_memory.sort();
+        assert_eq!(in_memory, via_fts, "query `{dsl}`");
+    }
+}
+
+#[test]
+fn fts_tokenizer_matches_unicode61_and_leaves_no_rows_behind() {
+    let mut tokenizer = FtsTokenizer::new().expect("tokenizer");
+    assert_eq!(
+        tokenizer
+            .tokenize("Über-Café, Dvořák_x 42")
+            .expect("tokens"),
+        ["uber", "cafe", "dvorak", "x", "42"]
+    );
+    assert_eq!(
+        tokenizer.tokenize(" !!! ").expect("tokens"),
+        Vec::<String>::new()
+    );
+    assert_eq!(tokenizer.tokenize("a a").expect("tokens"), ["a", "a"]);
+    let rows: i64 = tokenizer
+        .conn
+        .query_row("SELECT COUNT(*) FROM scratch", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(rows, 0);
+}
+
+/// Same agreement for span predicates (exact fields, µs durations, `LIKE` name terms).
+#[test]
+fn in_memory_span_matching_agrees_with_sql() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    let names = [
+        "POST /charge",
+        "GET /Cart",
+        "cache 50% full",
+        "cache_500",
+        "Ünïcode",
+    ];
+    let durations = [0.4, 1.0, 150.0, 150.001, 999.5, 2_000.0];
+    let mut spans = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        for (j, duration_ms) in durations.iter().enumerate() {
+            let mut s = span("t", &format!("s{i}-{j}"), None, (i * 10 + j) as i64);
+            s.name = (*name).to_owned();
+            s.duration_ms = *duration_ms;
+            s.service = if j % 2 == 0 { "checkout" } else { "auth" }.to_owned();
+            s.status = if i % 2 == 0 { "ok" } else { "error" }.to_owned();
+            spans.push(s);
+        }
+    }
+    store.ingest_spans(&spans).expect("ingest");
+    for dsl in [
+        "charge",
+        "CHARGE",
+        "cart",
+        "50%",
+        "_500",
+        "ünïcode",
+        "duration:>150ms",
+        "duration:>=150ms",
+        "duration:<1ms",
+        "duration:<=1ms",
+        "duration:>1s",
+        "service:auth status:error",
+        "status:ok duration:<1s cache",
+        "",
+    ] {
+        let parsed =
+            lumen_pulse_query::parse_query(&format!("{dsl} | limit 10000")).expect("parse");
+        let mut via_sql: Vec<String> = store
+            .query_spans(&format!("{dsl} | limit 10000"))
+            .expect("query")
+            .into_iter()
+            .map(|s| s.span_id)
+            .collect();
+        via_sql.sort();
+        let mut in_memory: Vec<String> = spans
+            .iter()
+            .filter(|s| parsed.matches_span(&s.service, &s.status, s.duration_us(), &s.name))
+            .map(|s| s.span_id.clone())
+            .collect();
+        in_memory.sort();
+        assert_eq!(in_memory, via_sql, "query `{dsl}`");
     }
 }

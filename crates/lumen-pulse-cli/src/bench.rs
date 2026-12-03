@@ -16,6 +16,10 @@ pub const SPAN_BATCH: usize = 5_000;
 pub const SPAN_GATE_PER_SEC: f64 = 50_000.0;
 pub const FTS_GATE_P95_MS: f64 = 8.0;
 pub const RSS_GATE_KIB: u64 = 25 * 1024;
+/// Live-tail load: total ingested events per second (spans + logs, half of them matching).
+pub const TAIL_LOAD_PER_SEC: usize = 2_000;
+/// Live-tail gate: p99 ingest-to-stream latency.
+pub const TAIL_GATE_P99_MS: f64 = 25.0;
 
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
@@ -23,6 +27,8 @@ pub struct BenchOptions {
     pub log_rows: usize,
     pub fts_queries: usize,
     pub measure_rss: bool,
+    /// Seconds of live-tail load; 0 skips the gate.
+    pub tail_seconds: u64,
 }
 
 struct Gate {
@@ -46,6 +52,12 @@ pub fn run(options: &BenchOptions) -> Result<bool, Box<dyn std::error::Error>> {
         options.log_rows,
         options.fts_queries,
     )?);
+    if options.tail_seconds > 0 {
+        gates.push(live_tail(
+            &dir.path().join("tail.db"),
+            Duration::from_secs(options.tail_seconds),
+        )?);
+    }
     if options.measure_rss {
         gates.push(idle_rss(&dir.path().join("idle.db"))?);
     }
@@ -80,7 +92,7 @@ fn span_ingestion(db: &Path, batches: usize) -> Result<Gate, StorageError> {
                     name: format!("GET /api/items/{}", n % 50),
                     status: if n.is_multiple_of(97) { "error" } else { "ok" }.to_owned(),
                     started_at_ms: 1_764_590_000_000 + n as i64,
-                    duration_ms: (n % 400) as u32,
+                    duration_ms: (n % 400) as f64,
                     attributes: json!({
                         "http.response.status_code": 200,
                         "http.route": "/api/items/{id}",
@@ -275,6 +287,231 @@ fn idle_rss(db: &Path) -> Result<Gate, Box<dyn std::error::Error>> {
     })
 }
 
+/// Batches per second per signal; each batch carries `BATCH_RECORDS` records.
+const TAIL_TICKS_PER_SEC: usize = 100;
+const TAIL_BATCH_RECORDS: usize = TAIL_LOAD_PER_SEC / 2 / TAIL_TICKS_PER_SEC;
+const TAIL_SERVICE: &str = "tail-bench";
+
+/// Ingest-to-stream latency of `/api/tail` under `TAIL_LOAD_PER_SEC` events/sec: a subscriber
+/// for `service:tail-bench tail` receives every matching span and log (half the load; the other
+/// half is filtered out; the text term puts every matching log body through the FTS5 tokenizer) while the same server writes everything to a file-backed WAL store. Latency
+/// runs from just before a batch's `POST` is written to when its SSE frame is parsed.
+fn live_tail(db: &Path, load_for: Duration) -> Result<Gate, Box<dyn std::error::Error>> {
+    let store = std::sync::Arc::new(std::sync::Mutex::new(PulseStore::open(db)?));
+    // Same runtime shape as `lumen-pulse serve`.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+    let outcome = runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::server::serve(listener, store, async {
+            let _ = stopped.await;
+        }));
+        let result = drive_tail_load(addr, load_for).await;
+        let _ = stop.send(());
+        let _ = server.await;
+        result
+    });
+    let outcome = outcome.map_err(|err| err.to_string())?;
+
+    let TailOutcome {
+        mut latencies_ms,
+        expected,
+        posted,
+        elapsed,
+    } = outcome;
+    latencies_ms.sort_by(f64::total_cmp);
+    let delivered = latencies_ms.len();
+    let p99 = percentile(&latencies_ms, 99);
+    let rate = posted as f64 / elapsed.as_secs_f64();
+    Ok(Gate {
+        name: "Live tail latency",
+        workload: format!(
+            "{rate:.0} events/sec for {:.0}s (spans + logs, file-backed WAL), {delivered}/{expected} matching delivered",
+            elapsed.as_secs_f64()
+        ),
+        measured: format!(
+            "p99 {p99:.2} ms (p50 {:.2}, p95 {:.2}, max {:.2})",
+            percentile(&latencies_ms, 50),
+            percentile(&latencies_ms, 95),
+            latencies_ms.last().copied().unwrap_or(0.0)
+        ),
+        target: format!("p99 <= {TAIL_GATE_P99_MS} ms, nothing dropped"),
+        passed: delivered == expected
+            && expected > 0
+            && p99 <= TAIL_GATE_P99_MS
+            && rate >= TAIL_LOAD_PER_SEC as f64 * 0.95,
+    })
+}
+
+struct TailOutcome {
+    latencies_ms: Vec<f64>,
+    expected: usize,
+    posted: usize,
+    elapsed: Duration,
+}
+
+async fn drive_tail_load(
+    addr: std::net::SocketAddr,
+    load_for: Duration,
+) -> Result<TailOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let epoch = Instant::now();
+    let mut tail = tokio::net::TcpStream::connect(addr).await?;
+    tail.set_nodelay(true)?;
+    tail.write_all(
+        format!("GET /api/tail?q=service%3A{TAIL_SERVICE}%20tail HTTP/1.1\r\nHost: bench\r\n\r\n")
+            .as_bytes(),
+    )
+    .await?;
+    // Wait for the preamble so the subscription exists before load starts.
+    let mut pending = Vec::new();
+    while !pending.windows(5).any(|w| w == b"tail\n") {
+        let mut chunk = [0_u8; 1024];
+        let n = tail.read(&mut chunk).await?;
+        if n == 0 {
+            return Err("live tail closed before its preamble".into());
+        }
+        pending.extend_from_slice(&chunk[..n]);
+    }
+
+    let ticks = (load_for.as_secs_f64() * TAIL_TICKS_PER_SEC as f64).round() as usize;
+    let matching_per_batch = TAIL_BATCH_RECORDS / 2;
+    let expected = ticks * matching_per_batch * 2;
+    let reader = tokio::spawn(async move {
+        let mut latencies = Vec::with_capacity(expected);
+        let mut buf = Vec::new();
+        let deadline = tokio::time::sleep(load_for + Duration::from_secs(5));
+        tokio::pin!(deadline);
+        while latencies.len() < expected {
+            let mut chunk = [0_u8; 16 * 1024];
+            let n = tokio::select! {
+                read = tail.read(&mut chunk) => read?,
+                () = &mut deadline => break,
+            };
+            if n == 0 {
+                break;
+            }
+            let received_us = epoch.elapsed().as_micros() as f64;
+            buf.extend_from_slice(&chunk[..n]);
+            let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            for line in buf[..complete].split(|&b| b == b'\n') {
+                let Some(data) = line.strip_prefix(b"data: ") else {
+                    continue;
+                };
+                let event: serde_json::Value = serde_json::from_slice(data)?;
+                let sent_us = event["attributes"]["bench.sent_us"]
+                    .as_f64()
+                    .ok_or("tail event without bench.sent_us")?;
+                latencies.push((received_us - sent_us) / 1_000.0);
+            }
+            buf.drain(..complete);
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(latencies)
+    });
+
+    let started = Instant::now();
+    let spans = tokio::spawn(post_tail_batches(addr, "/v1/traces", ticks, epoch));
+    let logs = tokio::spawn(post_tail_batches(addr, "/v1/logs", ticks, epoch));
+    let posted = spans.await?? + logs.await??;
+    let elapsed = started.elapsed();
+    let latencies_ms = reader.await??;
+    Ok(TailOutcome {
+        latencies_ms,
+        expected,
+        posted,
+        elapsed,
+    })
+}
+
+/// Posts `ticks` native-JSON batches at `TAIL_TICKS_PER_SEC` over one keep-alive connection.
+async fn post_tail_batches(
+    addr: std::net::SocketAddr,
+    path: &'static str,
+    ticks: usize,
+    epoch: Instant,
+) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut conn = tokio::net::TcpStream::connect(addr).await?;
+    conn.set_nodelay(true)?;
+    let mut interval = tokio::time::interval(Duration::from_secs(1) / TAIL_TICKS_PER_SEC as u32);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+    let mut posted = 0;
+    let mut response = Vec::new();
+    for tick in 0..ticks {
+        interval.tick().await;
+        let sent_us = epoch.elapsed().as_micros() as u64;
+        let records: Vec<serde_json::Value> = (0..TAIL_BATCH_RECORDS)
+            .map(|i| {
+                let service = if i % 2 == 0 { TAIL_SERVICE } else { "noise" };
+                let seq = tick * TAIL_BATCH_RECORDS + i;
+                let attributes = json!({ "bench.sent_us": sent_us, "seq": seq });
+                if path == "/v1/traces" {
+                    json!({
+                        "traceId": format!("{:032x}", seq + 1),
+                        "spanId": format!("{:016x}", seq + 1),
+                        "service": service, "name": "GET /tail", "status": "ok",
+                        "startedAtMs": 1_764_590_000_000_u64 + seq as u64,
+                        "durationMs": 1.5, "attributes": attributes,
+                    })
+                } else {
+                    json!({
+                        "timestampMs": 1_764_590_000_000_u64 + seq as u64,
+                        "service": service, "severity": "info",
+                        "body": format!("tail bench line {seq}"), "attributes": attributes,
+                    })
+                }
+            })
+            .collect();
+        let body = serde_json::to_vec(&records)?;
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: bench\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        conn.write_all(head.as_bytes()).await?;
+        conn.write_all(&body).await?;
+
+        // Read one response: head, then `Content-Length` body bytes.
+        response.clear();
+        let head_end = loop {
+            if let Some(pos) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let mut chunk = [0_u8; 1024];
+            let n = conn.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(format!("{path}: connection closed").into());
+            }
+            response.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&response[..head_end]).to_ascii_lowercase();
+        if !head.starts_with("http/1.1 202") {
+            return Err(format!("{path}: unexpected response {head}").into());
+        }
+        let length: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or("response without content-length")?;
+        while response.len() < head_end + length {
+            let mut chunk = [0_u8; 1024];
+            let n = conn.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(format!("{path}: truncated response").into());
+            }
+            response.extend_from_slice(&chunk[..n]);
+        }
+        posted += TAIL_BATCH_RECORDS;
+    }
+    Ok(posted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +526,18 @@ mod tests {
         assert!(
             !logs.workload.contains("(0 hits)"),
             "needles must be planted"
+        );
+    }
+
+    #[test]
+    fn live_tail_gate_delivers_every_matching_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gate = live_tail(&dir.path().join("t.db"), Duration::from_millis(300)).expect("tail");
+        // Latency is not asserted in debug builds; delivery is.
+        assert!(
+            gate.workload.contains("300/300 matching delivered"),
+            "{}",
+            gate.workload
         );
     }
 

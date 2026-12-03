@@ -1,0 +1,28 @@
+{
+  "name": "@lumen-pulse/sdk-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Exports traces and logs with the official Node.js, Go, and Rust OpenTelemetry SDKs to a real lumen-pulse server and verifies storage, query API, and live tail.",
+  "type": "module",
+  "scripts": {
+    "e2e": "node src/run.ts",
+    "typecheck": "tsrs --noEmit"
+  },
+  "devDependencies": {
+    "@opentelemetry/api": "catalog:",
+    "@opentelemetry/api-logs": "catalog:",
+    "@opentelemetry/context-async-hooks": "catalog:",
+    "@opentelemetry/core": "catalog:",
+    "@opentelemetry/exporter-logs-otlp-http": "catalog:",
+    "@opentelemetry/exporter-logs-otlp-proto": "catalog:",
+    "@opentelemetry/exporter-trace-otlp-http": "catalog:",
+    "@opentelemetry/exporter-trace-otlp-proto": "catalog:",
+    "@opentelemetry/otlp-exporter-base": "catalog:",
+    "@opentelemetry/resources": "catalog:",
+    "@opentelemetry/sdk-logs": "catalog:",
+    "@opentelemetry/sdk-trace": "catalog:",
+    "@types/node": "catalog:",
+    "tsrs": "catalog:",
+    "typescript": "catalog:"
+  }
+}

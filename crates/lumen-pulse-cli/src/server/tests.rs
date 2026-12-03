@@ -25,8 +25,10 @@ fn hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn store() -> Mutex<PulseStore> {
-    Mutex::new(PulseStore::open_in_memory().expect("store"))
+fn store() -> AppState {
+    AppState::new(Arc::new(Mutex::new(
+        PulseStore::open_in_memory().expect("store"),
+    )))
 }
 
 fn request(method: Method, target: &str) -> ApiRequest {
@@ -180,7 +182,7 @@ async fn otlp_protobuf_traces_and_gzip_logs_build_a_correlated_trace() {
     assert_eq!(spans[0]["spanId"], ROOT_HEX);
     assert_eq!(spans[0]["parentSpanId"], Value::Null);
     assert_eq!(spans[0]["status"], "error");
-    assert_eq!(spans[0]["durationMs"], 412);
+    assert_eq!(spans[0]["durationMs"], 412.0);
     assert_eq!(spans[1]["parentSpanId"], ROOT_HEX);
     assert_eq!(spans[1]["service"], "checkout");
     assert_eq!(trace["logs"][0]["severity"], "ERROR");
@@ -227,7 +229,7 @@ async fn otlp_json_ingest_replies_with_json_and_partial_success() {
     ))
     .await;
     assert_eq!(spans["spans"].as_array().map(Vec::len), Some(1));
-    assert_eq!(spans["spans"][0]["durationMs"], 18);
+    assert_eq!(spans["spans"][0]["durationMs"], 18.0);
 }
 
 #[tokio::test]
@@ -260,11 +262,53 @@ async fn native_json_arrays_and_rum_beacons_are_accepted() {
     let stats = body_json(route(&store, &request(Method::GET, "/api/stats"))).await;
     assert_eq!(
         stats,
-        serde_json::json!({"spans": 1, "logs": 1, "rumEvents": 1})
+        serde_json::json!({"spans": 1, "logs": 1, "rumEvents": 1, "tailSubscribers": 0})
     );
 
     let bad = route(&store, &post("/v1/rum", "application/json", b"{}".to_vec()));
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A batch the store did not commit never reaches the live tail (nor, on exporter retries, more
+/// than once): tails show exactly what the query API returns.
+#[tokio::test]
+async fn failed_writes_are_not_streamed() {
+    use http_body_util::BodyExt as _;
+
+    let state = store();
+    let mut tail = state
+        .tail
+        .subscribe(
+            lumen_pulse_query::parse_query("").expect("parse"),
+            TailKind::All,
+        )
+        .expect("subscribe");
+    let preamble = tail.frame().await.expect("frame").expect("infallible");
+    assert!(preamble.is_data());
+
+    let poisoner = Arc::clone(&state.store);
+    std::thread::spawn(move || {
+        let _guard = poisoner.lock().expect("lock");
+        panic!("poison the store lock");
+    })
+    .join()
+    .expect_err("thread panicked");
+
+    let logs = r#"[{"timestampMs":1,"service":"s","severity":"INFO","traceId":null,"body":"lost","attributes":{}}]"#;
+    let response = route(&state, &post("/v1/logs", "application/json", logs.into()));
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let response = route(
+        &state,
+        &post(
+            "/v1/traces",
+            "application/x-protobuf",
+            otlp_traces().encode_to_vec(),
+        ),
+    );
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let next = tokio::time::timeout(Duration::from_millis(200), tail.frame()).await;
+    assert!(next.is_err(), "nothing was streamed: {next:?}");
 }
 
 #[tokio::test]
@@ -315,7 +359,7 @@ async fn ingest_errors_use_otlp_status_codes_and_bodies() {
     assert_eq!(response.headers()[ALLOW], "POST, OPTIONS");
 
     assert_eq!(
-        store.lock().expect("lock").counts().expect("counts"),
+        store.store.lock().expect("lock").counts().expect("counts"),
         (0, 0, 0)
     );
 }
@@ -349,7 +393,8 @@ async fn cors_preflight_is_limited_to_ingest_routes() {
 #[tokio::test]
 async fn query_api_decodes_parameters_and_validates_input() {
     let store = store();
-    crate::seed::seed_demo_data(&mut store.lock().expect("lock"), 1_764_590_000_000).expect("seed");
+    crate::seed::seed_demo_data(&mut store.store.lock().expect("lock"), 1_764_590_000_000)
+        .expect("seed");
 
     let spans = body_json(route(
         &store,
@@ -558,4 +603,139 @@ Connection: close
 
     stop_tx.send(()).expect("stop");
     server.await.expect("join").expect("serve");
+}
+
+/// Reads from `stream` into `buf` until `needle` appears after `from`, returning its offset.
+async fn read_until(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+    from: usize,
+    needle: &[u8],
+) -> usize {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pos) = buf[from..].windows(needle.len()).position(|w| w == needle) {
+                return from + pos;
+            }
+            let mut chunk = [0_u8; 4096];
+            let n = stream.read(&mut chunk).await.expect("read");
+            assert!(
+                n > 0,
+                "stream closed before {:?}",
+                String::from_utf8_lossy(needle)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("timed out waiting for stream data")
+}
+
+/// The JSON payload of the SSE frame whose `event:` line starts at `at`.
+fn sse_data(buf: &[u8], at: usize) -> Value {
+    let frame = String::from_utf8_lossy(&buf[at..]);
+    let data = frame
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("data line");
+    serde_json::from_str(data).expect("frame json")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_tail_streams_matching_records_over_real_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shared: SharedStore = Arc::new(Mutex::new(PulseStore::open_in_memory().expect("store")));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, Arc::clone(&shared), async {
+        let _ = stop_rx.await;
+    }));
+
+    let mut tail = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    tail.write_all(
+        b"GET /api/tail?q=service%3Acheckout+status%3Aerror HTTP/1.1\r\nHost: t\r\n\r\n",
+    )
+    .await
+    .expect("subscribe");
+    let mut buf = Vec::new();
+    let preamble = read_until(&mut tail, &mut buf, 0, b": lumen-pulse live tail").await;
+    let head = String::from_utf8_lossy(&buf[..preamble]).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-type: text/event-stream"), "{head}");
+    assert!(head.contains("cache-control: no-cache"), "{head}");
+    assert!(head.contains("transfer-encoding: chunked"), "{head}");
+
+    let (_, stats) = http_exchange(
+        addr,
+        "GET /api/stats HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        b"",
+    )
+    .await;
+    let stats: Value = serde_json::from_slice(&stats).expect("stats");
+    assert_eq!(stats["tailSubscribers"], 1);
+
+    // zstd-compressed OTLP protobuf: the error root span matches, the ok child does not.
+    let payload = ruzstd::encoding::compress_to_vec(
+        otlp_traces().encode_to_vec().as_slice(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    let (head, _) = http_exchange(
+        addr,
+        &format!(
+            "POST /v1/traces HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-protobuf\r\n\
+             Content-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        ),
+        &payload,
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    // Logs ignore span-only predicates (`status:`), exactly like `/api/logs`.
+    let logs = br#"[{"timestampMs":1,"service":"checkout","severity":"warn","body":"marker"}]"#;
+    let (head, _) = http_exchange(
+        addr,
+        &format!(
+            "POST /v1/logs HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            logs.len()
+        ),
+        logs,
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+
+    let span_at = read_until(&mut tail, &mut buf, preamble, b"event: span\n").await;
+    let span = sse_data(&buf, span_at);
+    assert_eq!(span["spanId"], ROOT_HEX);
+    assert_eq!(span["status"], "error");
+    let log_at = read_until(&mut tail, &mut buf, span_at, b"event: log\n").await;
+    assert_eq!(sse_data(&buf, log_at)["severity"], "WARN");
+    // Records are delivered in publish order, so the child span would precede the log.
+    let between = String::from_utf8_lossy(&buf[span_at + 1..log_at]).into_owned();
+    assert!(
+        !between.contains("event: span"),
+        "non-matching span leaked: {between}"
+    );
+
+    for (head, status) in [
+        ("GET /api/tail?q=%22open HTTP/1.1", "400"),
+        ("GET /api/tail?kind=metrics HTTP/1.1", "400"),
+        ("POST /api/tail HTTP/1.1", "405"),
+    ] {
+        let (reply, _) = http_exchange(
+            addr,
+            &format!("{head}\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            b"",
+        )
+        .await;
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {status}")),
+            "{head}: {reply}"
+        );
+    }
+
+    // Shutting down completes the chunked stream instead of leaving it hanging.
+    stop_tx.send(()).expect("stop");
+    server.await.expect("join").expect("serve");
+    read_until(&mut tail, &mut buf, log_at, b"\r\n0\r\n\r\n").await;
 }

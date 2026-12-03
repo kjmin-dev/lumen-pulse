@@ -1,0 +1,25 @@
+[package]
+name = "sdk-e2e-rust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+opentelemetry = { version = "0.33.1", features = ["trace", "logs"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["trace", "logs"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = [
+  "trace",
+  "logs",
+  "http-proto",
+  "http-json",
+  "reqwest-blocking-client",
+  "gzip-http",
+  "zstd-http",
+  "internal-logs",
+] }
+serde_json = "1"
+opentelemetry-appender-tracing = "0.33.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["registry"] }

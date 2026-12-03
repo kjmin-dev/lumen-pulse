@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual re-runs, e.g. when a pull_request event did not start a run.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -59,3 +61,18 @@ jobs:
           install_args: rust
       - uses: Swatinem/rust-cache@v2
       - run: mise run bench
+
+  sdk-e2e:
+    name: SDK interop (Node.js, Go, Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node pnpm rust go
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            e2e/sdk/rust -> target
+      - run: mise run e2e:sdk

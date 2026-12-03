@@ -55,7 +55,9 @@ export function buildWaterfall(spans: readonly SpanRecord[]): Waterfall {
   }
   const startMs = Math.min(...spans.map((s) => s.startedAtMs));
   const endMs = Math.max(...spans.map((s) => s.startedAtMs + spanDurationMs(s)));
-  const totalMs = Math.max(endMs - startMs, 1);
+  const totalMs = Math.max(endMs - startMs, 0);
+  // Layout scale only: a trace whose spans all have zero duration still gets visible bars.
+  const scaleMs = totalMs > 0 ? totalMs : 1;
 
   const rows: WaterfallRow[] = [];
   const visited = new Set<string>();
@@ -69,8 +71,8 @@ export function buildWaterfall(spans: readonly SpanRecord[]): Waterfall {
       depth,
       offsetMs,
       durationMs,
-      left: offsetMs / totalMs,
-      width: Math.max(durationMs / totalMs, 0.004),
+      left: offsetMs / scaleMs,
+      width: Math.max(durationMs / scaleMs, 0.004),
       orphan: span.parentSpanId !== null && depth === 0,
     });
     for (const child of (children.get(span.spanId) ?? []).toSorted(byStart)) {

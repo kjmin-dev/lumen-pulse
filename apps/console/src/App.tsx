@@ -1,8 +1,8 @@
 import { parseFilterDsl } from '@lumen-pulse/web';
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
 import { fetchLogs, fetchRollups, fetchSpans, fetchStats } from './api.js';
+import { HeatmapPanel, type OpenTrace } from './HeatmapPanel.js';
 import { LiveTail } from './LiveTail.js';
-import { RollupChart } from './RollupChart.js';
 import { TraceWaterfall } from './TraceWaterfall.js';
 import { useDebounced, useResource, useTicker } from './useResource.js';
 import { formatDuration, keyed, logKey, severityClass } from './waterfall.js';
@@ -14,6 +14,11 @@ const WINDOWS = [
   { label: '6h', ms: 6 * 60 * 60_000 },
   { label: '24h', ms: 24 * 60 * 60_000 },
 ] as const;
+
+// The chart library is loaded with the first chart, not with the app shell.
+const RollupChart = lazy(() =>
+  import('./RollupChart.js').then((m) => ({ default: m.RollupChart })),
+);
 
 const REFRESH_MS = 10_000;
 const timeFormat = new Intl.DateTimeFormat(undefined, {
@@ -32,7 +37,23 @@ export function App() {
   const [windowMs, setWindowMs] = useState<number>(WINDOWS[1].ms);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [liveTail, setLiveTail] = useState(true);
-  const [selectedTrace, setSelectedTrace] = useState<string | null>(null);
+  const [opened, setOpened] = useState<OpenTrace | null>(null);
+  const [drillMs, setDrillMs] = useState<number | null>(null);
+  const selectedTrace = opened?.traceId ?? null;
+  const setSelectedTrace = useCallback((traceId: string) => {
+    setOpened({ traceId, spanId: null, at: null });
+  }, []);
+  const openTrace = useCallback((open: OpenTrace) => {
+    setOpened(open);
+    setDrillMs(null);
+  }, []);
+  // Time from the input that opened a trace to the commit that shows its waterfall.
+  const measureDrill = useCallback((at: number) => {
+    const end = performance.now();
+    performance.measure('lumen-pulse:drill', { start: at, end });
+    setDrillMs(end - at);
+  }, []);
+  const drillStart = opened?.at ?? null;
 
   const query = useDebounced(dsl.trim(), 350);
   const tick = useTicker(REFRESH_MS, autoRefresh);
@@ -111,7 +132,9 @@ export function App() {
           </span>
           {rollups.error && <span className="text-xs text-rose-400">{rollups.error}</span>}
         </h2>
-        <RollupChart buckets={rollups.data ?? []} />
+        <Suspense fallback={<div className="h-[210px] animate-pulse rounded-lg bg-zinc-900" />}>
+          <RollupChart buckets={rollups.data ?? []} />
+        </Suspense>
         {rollups.data?.length === 0 && (
           <p className="mt-2 text-xs text-zinc-500">
             No spans in this window. Point an OTLP exporter at <code>http://127.0.0.1:4318</code> or
@@ -127,11 +150,21 @@ export function App() {
         onSelectTrace={setSelectedTrace}
       />
 
-      {selectedTrace && (
+      <HeatmapPanel
+        query={query}
+        windowMs={windowMs}
+        tick={tick}
+        drillMs={drillMs}
+        onOpenTrace={openTrace}
+      />
+
+      {opened && (
         <TraceWaterfall
-          key={selectedTrace}
-          traceId={selectedTrace}
-          onClose={() => setSelectedTrace(null)}
+          key={opened.traceId}
+          traceId={opened.traceId}
+          highlightSpanId={opened.spanId}
+          onClose={() => setOpened(null)}
+          onPainted={drillStart === null ? undefined : () => measureDrill(drillStart)}
         />
       )}
 
@@ -194,7 +227,7 @@ export function App() {
                 {log.traceId && (
                   <button
                     type="button"
-                    onClick={() => setSelectedTrace(log.traceId)}
+                    onClick={() => log.traceId && setSelectedTrace(log.traceId)}
                     className="shrink-0 text-violet-400 hover:text-violet-300"
                   >
                     trace →

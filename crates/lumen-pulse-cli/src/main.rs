@@ -1,3 +1,4 @@
+mod auth;
 mod bench;
 mod seed;
 mod server;
@@ -12,6 +13,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use lumen_pulse_storage::PulseStore;
 use tokio::net::TcpListener;
+
+use crate::auth::{Auth, AuthConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,6 +59,15 @@ enum Command {
         /// Seconds between retention passes.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         prune_interval_secs: u64,
+        /// Require `Authorization: Bearer <token>` on OTLP `/v1/traces` and `/v1/logs`
+        /// (`/v1/rum` beacons stay open).
+        #[arg(long, env = "LUMEN_PULSE_INGEST_TOKEN", hide_env_values = true,
+              value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        ingest_token: Option<String>,
+        /// Require this token (bearer header, or the console's sign-in session) on `/api/*`.
+        #[arg(long, env = "LUMEN_PULSE_READ_TOKEN", hide_env_values = true,
+              value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        read_token: Option<String>,
     },
     /// Measure the `docs/design.md` performance gates; exits non-zero if any gate fails.
     Bench {
@@ -74,6 +86,9 @@ enum Command {
         /// Seconds of 2,000 events/sec live-tail load (0 skips the live-tail gate).
         #[arg(long, default_value_t = 5)]
         tail_seconds: u64,
+        /// Spans spread over one hour for the latency-heatmap gate (0 skips it).
+        #[arg(long, default_value_t = 1_000_000)]
+        heatmap_spans: usize,
     },
 }
 
@@ -114,7 +129,13 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             listen,
             retention_hours,
             prune_interval_secs,
+            ingest_token,
+            read_token,
         } => {
+            let auth = Auth::new(AuthConfig {
+                ingest_token,
+                read_token,
+            })?;
             let store = if db.as_os_str() == ":memory:" {
                 PulseStore::open_in_memory()?
             } else {
@@ -127,6 +148,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .build()?;
             runtime.block_on(serve(
                 store,
+                auth,
                 listen,
                 retention_hours,
                 Duration::from_secs(prune_interval_secs),
@@ -138,6 +160,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             fts_queries,
             skip_rss,
             tail_seconds,
+            heatmap_spans,
         } => {
             if cfg!(debug_assertions) {
                 eprintln!(
@@ -150,6 +173,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 fts_queries: fts_queries.max(1),
                 measure_rss: !skip_rss,
                 tail_seconds,
+                heatmap_spans,
             })?;
             if !passed {
                 return Ok(ExitCode::FAILURE);
@@ -161,6 +185,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
 async fn serve(
     store: PulseStore,
+    auth: Auth,
     listen: SocketAddr,
     retention_hours: u64,
     prune_every: Duration,
@@ -176,7 +201,7 @@ async fn serve(
             prune_every,
         ));
     }
-    server::serve(listener, shared, async {
+    server::serve_with_auth(listener, shared, auth, async {
         let _ = tokio::signal::ctrl_c().await;
         eprintln!("lumen-pulse: shutting down");
     })

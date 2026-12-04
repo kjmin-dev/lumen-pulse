@@ -22,17 +22,18 @@ Instrumented Services & Browsers               lumen-pulse Binary (Rust + Hyper 
 ┌─────────────────────────────────┐           ┌──────────────────────────────────────────────┐
 │ OTel SDK traces (/v1/traces)    │──────────▶│ Ingest Router (/v1/traces, /logs, /rum)      │
 │ OTel SDK logs (/v1/logs)        │──────────▶│ lumen-pulse-otlp (Protobuf/JSON, gzip/zstd)  │
-│ @lumen-pulse/web (/v1/rum)      │──────────▶│ TailHub (in-memory DSL match, before disk)   │
+│ @lumen-pulse/web (/v1/rum)      │──────────▶│ TailHub (in-memory DSL match, after commit)  │
 └─────────────────────────────────┘           │ PulseStore (SQLite WAL + FTS5 + Deflate)     │
                                               │ lumen-pulse-query (DSL -> Bound SqlParams)   │
                                               └──────────────────────┬───────────────────────┘
-                                                                     │ /api/spans, /logs, /traces, /rollups, /tail (SSE)
+                                                                     │ /api/spans, /logs, /traces, /rollups, /heatmap, /tail (SSE)
                                                                      ▼
                                               ┌──────────────────────────────────────────────┐
                                               │ Micro-APM Console (React 19 + Vite)          │
                                               │ - @lumen-ticks/core 10s p50/p95/max charts   │
                                               │ - trace waterfall + correlated FTS5 logs     │
-                                              │ - EventSource live tail                      │
+                                              │ - EventSource tail with Last-Event-ID resume │
+                                              │ - WebGPU/WebGL2 latency heatmap + drill-down │
                                               └──────────────────────────────────────────────┘
 ```
 
@@ -61,6 +62,7 @@ stage      := "limit" uint_1_to_10000
 | Batch span ingestion      | 5,000 spans per transaction on local NVMe                                                                          | Throughput >= 50,000 spans/sec                 | `mise run bench` (CI job `Performance gates`) |
 | FTS5 + service log filter | 1,000,000 stored log rows, selective 2-word phrase                                                                 | Query p95 <= 8 ms                              | `mise run bench` (CI job `Performance gates`) |
 | Live tail latency         | 2,000 events/sec (spans + logs) with one `/api/tail` subscriber (service filter + FTS5 text term), file-backed WAL | Ingest-to-stream p99 <= 25 ms, nothing dropped | `mise run bench` (CI job `Performance gates`) |
+| Latency heatmap           | 1,000,000 spans over one hour (log-uniform latencies with a slow tail), 120 columns, all spans and one service     | `/api/heatmap` matrix p95 <= 250 ms            | `mise run bench` (CI job `Performance gates`) |
 | Idle memory footprint     | `lumen-pulse serve` with warm WAL connection                                                                       | RSS <= 25 MB                                   | `mise run bench` (CI job `Performance gates`) |
 | Browser SDK size          | `@lumen-pulse/web` production bundle                                                                               | <= 3 KB gzip                                   | `packages/web/test/size.test.ts` (`check:js`) |
 
@@ -80,13 +82,14 @@ stage      := "limit" uint_1_to_10000
 | Metadata          | Span/log attributes stay top-level; `otel.resource`, `otel.scope.*`, `otel.span.kind`, `otel.events`, `otel.links`, `otel.span_id` hold OTLP metadata                                                                                |
 | Invalid spans     | Spans without a non-zero 16-byte trace ID and 8-byte span ID are dropped and counted in `partialSuccess.rejectedSpans`                                                                                                               |
 | Log mapping       | `timeUnixNano`, else `observedTimeUnixNano`, else receive time; `severityText`, else the `severityNumber` range name; non-string bodies stored as JSON text                                                                          |
-| Browser exporters | `/v1/*` answers CORS preflights with `Access-Control-Allow-Origin: *`; `/api/*` stays same-origin                                                                                                                                    |
+| Browser exporters | `/v1/*` answers CORS preflights with `Access-Control-Allow-Origin: *` (allowing `Authorization`); `/api/*` stays same-origin                                                                                                         |
+| Access control    | `serve --ingest-token` requires `Authorization: Bearer <token>` on `/v1/traces` and `/v1/logs` (`401` before the body is read); `/v1/rum` beacons stay open (§11)                                                                    |
 
 `mise run e2e:sdk` (CI job `SDK interop`) runs unmodified Node.js (`@opentelemetry/exporter-*-otlp-proto` and `-otlp-http`), Go (`otlptracehttp`, `otlploghttp`), and Rust (`opentelemetry-otlp` `http-proto`/`http-json`, plus `zstd`) exporters from [`e2e/sdk`](../e2e/sdk) against a real server, with and without compression. Each must round-trip a three-level parent/child trace and its span-correlated logs through `/api/traces/{traceId}`, the DSL search endpoints, and a `/api/tail` subscription opened before the export.
 
 ## 7. Query API and retention
 
-- `GET /api/spans?q=` and `GET /api/logs?q=` compile the pipe-filter DSL (§4); `GET /api/traces/{traceId}` returns spans ordered by start time (served by the `(trace_id, span_id)` primary key) plus logs sharing the `trace_id` (partial index).
+- `GET /api/spans?q=` and `GET /api/logs?q=` compile the pipe-filter DSL (§4); `/api/spans` also takes `from`/`to` (epoch ms, `[from, to)`), `minUs`/`maxUs` (`[minUs, maxUs)` µs), and `sort=newest|slowest`, ANDed with the DSL as bound parameters (the heatmap drill-down, §10). `GET /api/traces/{traceId}` returns spans ordered by start time (served by the `(trace_id, span_id)` primary key) plus logs sharing the `trace_id` (partial index).
 - Span `durationMs` and rollup `p50Ms`/`p95Ms`/`maxMs` are fractional milliseconds stored as whole microseconds (`duration_us`), so sub-millisecond spans keep their value.
 - `GET /api/rollups` buckets per service; `combined=true` merges every service into one exact series so each bucket start is unique, as `@lumen-ticks/core` requires strictly increasing times. Percentiles use the nearest-rank method.
 - All responses are camelCase JSON, matching `@lumen-pulse/web` types. SQLite work runs on Tokio's blocking pool so requests never stall the async workers.
@@ -94,7 +97,7 @@ stage      := "limit" uint_1_to_10000
 
 ## 8. Schema versioning
 
-`PRAGMA user_version` records the schema (`SCHEMA_VERSION = 2`). Opening a version-0 database that still has the original layout (spans keyed by `span_id` alone, whole-millisecond `duration_ms`) rebuilds `spans` in one transaction under the `(trace_id, span_id)` key with `duration_us = duration_ms * 1000`; logs, the FTS5 index, and RUM beacons are untouched. A database from a newer release is refused rather than modified.
+`PRAGMA user_version` records the schema (`SCHEMA_VERSION = 3`). Opening a version-0 database that still has the original layout (spans keyed by `span_id` alone, whole-millisecond `duration_ms`) rebuilds `spans` in one transaction under the `(trace_id, span_id)` key with `duration_us = duration_ms * 1000`; logs, the FTS5 index, and RUM beacons are untouched. Version 3 replaces the `spans(trace_id)` and `spans(started_at_ms)` indexes with covering `(started_at_ms, duration_us)` and `(service, started_at_ms, duration_us)` indexes and `(service, status, duration_us)`, so heatmap scans never touch the table (§10); a version-2 database gets them in place. A database from a newer release is refused rather than modified.
 
 ## 9. Live tail (`GET /api/tail`)
 
@@ -108,4 +111,26 @@ POST /v1/* ─▶ decode ─▶ PulseStore write (WAL commit) ─▶ TailHub.pub
 - A batch is published right after its WAL transaction commits (outside the store lock), so a tail shows exactly what the query API returns: a failed write, or an exporter retrying it, never surfaces or repeats records. Predicates run on the ingest thread; only matching records are kept, each serialized once and shared by every subscriber that wants it. Without subscribers publishing is a no-op, and log bodies are tokenized only for queries with text terms.
 - Memory is bounded on every path: each subscriber queues at most 1,024 frames, all queues together at most 32 MiB, and a record whose frame exceeds 1 MiB is not streamed. Records that do not fit are counted and reported before the subscriber's next record as `event: lagged` with `{"dropped": n}`; ingestion never waits for a client. A client whose queue stays full for 30 s (it stopped reading) is disconnected and its slot freed. At most 64 streams are open (`503` with `Retry-After` beyond that); `/api/stats` reports `tailSubscribers`.
 - `: keepalive` comments every 15 s keep proxies from closing idle streams; `retry: 2000` sets `EventSource` reconnection; `X-Accel-Buffering: no` disables reverse-proxy buffering; sockets use `TCP_NODELAY`. Shutdown completes every open stream.
-- The console batches frames into one React update per animation frame, so a 2,000 events/sec stream renders at display rate and keeps the newest 200 records.
+- **Resume.** Every record frame carries an SSE `id:` cursor `<span rowid>:<log id>`, and the preamble carries the stream's start cursor. Ingestion takes the hub's publish order (`TailHub::sequencer`) before it releases the store lock, so batches publish in commit order and a cursor never passes a committed record that has not been published; the hub starts from the store's largest rowids. When `EventSource` reconnects with `Last-Event-ID`, the server subscribes first (fixing the live start cursor), then replays from storage what the query selects between the two cursors (`spans_after` / `logs_after`, the same `compile_*_sql` WHERE clauses, so a replay selects what a search would): at most the newest 1,000 records per kind and 8 MiB, the rest reported as `lagged`, followed by an `id:` at the start cursor. A cursor past the start (another database, or span rowids restarting after retention emptied the table) replays that kind from the beginning; a malformed one is ignored.
+- Log bodies are tokenized on a per-thread FTS5 tokenizer, so concurrent ingest requests never wait on one another to evaluate text terms.
+- The console batches frames into one React update per animation frame, so a 2,000 events/sec stream renders at display rate and keeps the newest 200 records. Its dev and preview proxies end the browser's stream when the server's ends, so `EventSource` reconnects and resumes.
+
+## 10. Latency heatmap (`GET /api/heatmap`)
+
+```text
+GET /api/heatmap?q=&from=&to=&columns= ─▶ covering-index scan (started_at_ms, duration_us) ─▶ dense column × 512-row counts
+                                          + slowest (duration, rowid) per cell ─▶ trimmed rows + top-10 exemplars per column
+```
+
+- Rows are log-linear: row `floor(8 · log2(max(µs, 1)))`, eight rows per doubling (each about 9% wide), so one matrix spans 1 µs to hours with constant relative resolution. The response carries only the occupied row range (`rowMin`, `rows`) and column-major `counts`.
+- Columns snap to round widths (1 s, 2 s, 5 s, … 24 h) aligned to the epoch, so refreshes line up. `columns` (default 120, at most 720) is the wanted count; windows longer than 31 days, empty windows, and bad parameters are `400`. The DSL filters spans exactly as `/api/spans` does.
+- **Exemplars.** For the 10 slowest occupied cells of every column the response names that cell's slowest span (`traceId`, `spanId`, service, name, status, start, duration), found with rowid point lookups after the scan. A selection's slowest span is therefore known locally whenever each selected column's highest occupied cell is among them, which always holds for an outlier cluster at the top of a column.
+- **Drill-down in one frame.** The console prefetches the traces of the slowest 8 exemplars when a heatmap arrives, the hovered cell's exemplar, and the slowest exemplar under a drag while it is in progress, into a 64-trace LRU. Releasing the drag zooms the chart to the selection and, in the same React commit, opens that trace's waterfall from the cache with the span highlighted. The console measures pointer `timeStamp` to the waterfall's layout effect (`performance.measure('lumen-pulse:drill')`) and shows it: 2.6–3.4 ms in a production build, under one 16.7 ms frame. Selections whose slowest span is not an exemplar fall back to `/api/spans?sort=slowest` within the cell bounds and open the first result.
+- Rendering uses `@lumen-ticks/core`'s heatmap series (`markRenderer: 'auto'`: WebGPU, else WebGL2, else canvas; the console shows which), with a log color scale over counts and latency labels computed from the visible `log2(µs)` price range. Refreshing pauses while a selection is open, so the matrix under it does not move.
+- The chart library loads lazily with the first chart, keeping the console's initial bundle under Vite's 500 kB warning.
+
+## 11. Access control
+
+- `serve --ingest-token <t>` (or `LUMEN_PULSE_INGEST_TOKEN`) requires `Authorization: Bearer <t>` on `POST /v1/traces` and `/v1/logs`, the header the OpenTelemetry SDKs send from `OTEL_EXPORTER_OTLP_HEADERS`. It is checked before the body is read. `POST /v1/rum` stays open because browser beacons cannot keep a secret.
+- `serve --read-token <t>` (or `LUMEN_PULSE_READ_TOKEN`) guards `/api/*`, the live tail included: scripts send the bearer token; the console posts it once to `POST /api/session` and receives a random per-process session cookie (`HttpOnly`, `SameSite=Strict`, `Path=/api`) that `fetch` and `EventSource` send on their own. `GET /api/session` reports `{required, authenticated}`; `DELETE` clears the cookie. A restart signs every console out, and the console returns to its sign-in form on any `401`.
+- `/healthz` and CORS preflights stay open. Tokens and sessions are compared in constant time. Without a flag the routes stay open, as before. The tokens travel in plain HTTP headers: put a TLS-terminating proxy in front of a server others can reach.

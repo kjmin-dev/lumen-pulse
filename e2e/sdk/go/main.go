@@ -1,18 +1,27 @@
-// Usage: go run . [plain|gzip]
+// Usage: go run . [plain|gzip|zstd]
 //
 // Exports a 3-level trace and two span-correlated logs with the official Go OTel SDK
 // (otlptracehttp + otlploghttp, Protobuf) to $OTEL_EXPORTER_OTLP_ENDPOINT, then prints the
 // span IDs as JSON for e2e/sdk/node/src/run.ts to verify.
+//
+// The Go exporters only offer gzip compression, so `zstd` mode keeps them uncompressed and
+// hands them an http.Client whose RoundTripper zstd-compresses each request body the SDK
+// produced and sets `Content-Encoding: zstd` before forwarding it.
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -62,6 +71,37 @@ func (c checkedLogExporter) Export(ctx context.Context, r []sdklog.Record) error
 func (c checkedLogExporter) Shutdown(ctx context.Context) error   { return c.inner.Shutdown(ctx) }
 func (c checkedLogExporter) ForceFlush(ctx context.Context) error { return c.inner.ForceFlush(ctx) }
 
+// zstdTransport zstd-compresses every OTLP request body the SDK hands it and forwards the
+// request with `Content-Encoding: zstd` and the compressed Content-Length.
+type zstdTransport struct {
+	base http.RoundTripper
+	enc  *zstd.Encoder
+	sent *atomic.Int64
+}
+
+func (t zstdTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return nil, fmt.Errorf("zstd transport: %s %s has no body", req.Method, req.URL)
+	}
+	if enc := req.Header.Get("Content-Encoding"); enc != "" {
+		return nil, fmt.Errorf("zstd transport: body already encoded as %q", enc)
+	}
+	raw, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("zstd transport: read body: %w", err)
+	}
+	compressed := t.enc.EncodeAll(raw, nil)
+	out := req.Clone(req.Context())
+	out.Body = io.NopCloser(bytes.NewReader(compressed))
+	out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(compressed)), nil }
+	out.ContentLength = int64(len(compressed))
+	out.Header.Set("Content-Encoding", "zstd")
+	t.sent.Add(1)
+	fmt.Fprintf(os.Stderr, "[zstd] %s %d -> %d bytes\n", req.URL.Path, len(raw), len(compressed))
+	return t.base.RoundTrip(out)
+}
+
 func must(err error, what string) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", what, err)
@@ -75,8 +115,13 @@ func main() {
 		mode = os.Args[1]
 	}
 	service := "e2e-go"
-	if mode == "gzip" {
-		service = "e2e-go-gzip"
+	switch mode {
+	case "plain":
+	case "gzip", "zstd":
+		service = "e2e-go-" + mode
+	default:
+		fmt.Fprintf(os.Stderr, "unknown mode %s; expected plain, gzip, or zstd\n", mode)
+		os.Exit(2)
 	}
 	ctx := context.Background()
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { fail("otel error handler: " + err.Error()) }))
@@ -84,9 +129,20 @@ func main() {
 	// The endpoint comes from OTEL_EXPORTER_OTLP_ENDPOINT (default http://localhost:4318).
 	topts := []otlptracehttp.Option{otlptracehttp.WithInsecure()}
 	lopts := []otlploghttp.Option{otlploghttp.WithInsecure()}
-	if mode == "gzip" {
+	var zstdRequests atomic.Int64
+	switch mode {
+	case "gzip":
 		topts = append(topts, otlptracehttp.WithCompression(otlptracehttp.GzipCompression))
 		lopts = append(lopts, otlploghttp.WithCompression(otlploghttp.GzipCompression))
+	case "zstd":
+		enc, err := zstd.NewWriter(nil)
+		must(err, "zstd.NewWriter")
+		client := &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: zstdTransport{base: http.DefaultTransport, enc: enc, sent: &zstdRequests},
+		}
+		topts = append(topts, otlptracehttp.WithCompression(otlptracehttp.NoCompression), otlptracehttp.WithHTTPClient(client))
+		lopts = append(lopts, otlploghttp.WithCompression(otlploghttp.NoCompression), otlploghttp.WithHTTPClient(client))
 	}
 	texp, err := otlptracehttp.New(ctx, topts...)
 	must(err, "otlptracehttp.New")
@@ -150,6 +206,11 @@ func main() {
 	}
 	if err := lp.Shutdown(ctx); err != nil {
 		fail("lp.Shutdown: " + err.Error())
+	}
+
+	// Traces and logs each go out in at least one request through the zstd transport.
+	if mode == "zstd" && zstdRequests.Load() < 2 {
+		fail(fmt.Sprintf("zstd transport saw %d request(s), expected at least 2", zstdRequests.Load()))
 	}
 
 	out, _ := json.Marshal(map[string]any{"expectLogs": 2,

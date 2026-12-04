@@ -282,7 +282,8 @@ async fn failed_writes_are_not_streamed() {
             lumen_pulse_query::parse_query("").expect("parse"),
             TailKind::All,
         )
-        .expect("subscribe");
+        .expect("subscribe")
+        .0;
     let preamble = tail.frame().await.expect("frame").expect("infallible");
     assert!(preamble.is_data());
 
@@ -362,6 +363,112 @@ async fn ingest_errors_use_otlp_status_codes_and_bodies() {
         store.store.lock().expect("lock").counts().expect("counts"),
         (0, 0, 0)
     );
+}
+
+#[tokio::test]
+async fn heatmap_api_buckets_spans_and_validates_its_window() {
+    let state = store();
+    let spans = r#"[
+        {"traceId":"t1","spanId":"a","service":"checkout","name":"GET /a","status":"ok",
+         "startedAtMs":1000,"durationMs":1.024,"attributes":{}},
+        {"traceId":"t2","spanId":"b","service":"checkout","name":"GET /b","status":"error",
+         "startedAtMs":12000,"durationMs":2.048,"attributes":{}},
+        {"traceId":"t3","spanId":"c","service":"auth","name":"GET /c","status":"ok",
+         "startedAtMs":13000,"durationMs":9.0,"attributes":{}}
+    ]"#;
+    let response = route(
+        &state,
+        &post("/v1/traces", "application/json", spans.into()),
+    );
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let heat = body_json(route(
+        &state,
+        &request(
+            Method::GET,
+            "/api/heatmap?q=service%3Acheckout&from=0&to=20000&columns=2",
+        ),
+    ))
+    .await;
+    assert_eq!(heat["startMs"], 0);
+    assert_eq!(heat["columnMs"], 10_000);
+    assert_eq!(heat["columns"], 2);
+    assert_eq!(heat["rowsPerOctave"], 8);
+    assert_eq!(heat["rowMin"], 80, "1.024 ms = 2^10 µs");
+    assert_eq!(heat["rows"], 9, "up to 2^11 µs");
+    assert_eq!(heat["total"], 2);
+    assert_eq!(
+        heat["counts"],
+        serde_json::json!([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    );
+    assert_eq!(heat["exemplars"][1]["traceId"], "t2");
+    assert_eq!(heat["exemplars"][1]["column"], 1);
+    assert_eq!(heat["exemplars"][1]["row"], 8);
+    assert_eq!(heat["exemplars"][1]["durationMs"], 2.048);
+
+    // Without a window the last 15 minutes are used (nothing here is that recent).
+    let recent = body_json(route(&state, &request(Method::GET, "/api/heatmap"))).await;
+    assert_eq!(
+        (recent["total"].clone(), recent["rows"].clone()),
+        (0.into(), 0.into())
+    );
+
+    for bad in [
+        "/api/heatmap?from=x",
+        "/api/heatmap?from=10&to=10",
+        "/api/heatmap?from=0&to=10&columns=0",
+        "/api/heatmap?from=0&to=10&columns=721",
+        "/api/heatmap?from=0&to=99999999999",
+        "/api/heatmap?q=duration%3A%3Eabc",
+    ] {
+        let response = route(&state, &request(Method::GET, bad));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert!(body_json(response).await["error"].is_string(), "{bad}");
+    }
+    let response = route(
+        &state,
+        &post("/api/heatmap", "application/json", Vec::new()),
+    );
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // A heatmap selection lists its spans through `/api/spans` bounds, slowest first.
+    let traces = |spans: &Value| -> Vec<String> {
+        spans["spans"]
+            .as_array()
+            .expect("spans")
+            .iter()
+            .map(|s| s["traceId"].as_str().expect("id").to_owned())
+            .collect()
+    };
+    let all = body_json(route(
+        &state,
+        &request(Method::GET, "/api/spans?q=&from=0&to=20000&sort=slowest"),
+    ))
+    .await;
+    assert_eq!(traces(&all), ["t3", "t2", "t1"]);
+    let cell = body_json(route(
+        &state,
+        &request(
+            Method::GET,
+            "/api/spans?q=service%3Acheckout&from=10000&to=20000&minUs=2000&maxUs=2049",
+        ),
+    ))
+    .await;
+    assert_eq!(traces(&cell), ["t2"]);
+    let exclusive = body_json(route(
+        &state,
+        &request(Method::GET, "/api/spans?minUs=1024&maxUs=2048"),
+    ))
+    .await;
+    assert_eq!(traces(&exclusive), ["t1"], "maxUs is exclusive");
+    for bad in [
+        "/api/spans?from=x",
+        "/api/spans?maxUs=1.5",
+        "/api/spans?sort=fastest",
+    ] {
+        let response = route(&state, &request(Method::GET, bad));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
 }
 
 #[tokio::test]
@@ -738,4 +845,261 @@ async fn live_tail_streams_matching_records_over_real_http() {
     stop_tx.send(()).expect("stop");
     server.await.expect("join").expect("serve");
     read_until(&mut tail, &mut buf, log_at, b"\r\n0\r\n\r\n").await;
+}
+
+/// A tail that reconnects with `Last-Event-ID` gets the matching records it missed from
+/// storage, then the live ones, with no gap and no duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_tail_resumes_from_last_event_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shared: SharedStore = Arc::new(Mutex::new(PulseStore::open_in_memory().expect("store")));
+    // Stored before the server starts: cursors continue from the rows already there.
+    shared
+        .lock()
+        .expect("lock")
+        .ingest_logs(&[LogRecord {
+            timestamp_ms: 1,
+            service: "checkout".to_owned(),
+            severity: "INFO".to_owned(),
+            trace_id: None,
+            body: "before the server".to_owned(),
+            attributes: json!({}),
+        }])
+        .expect("seed");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, Arc::clone(&shared), async {
+        let _ = stop_rx.await;
+    }));
+    let post_logs = |bodies: &[&str]| {
+        let records: Vec<Value> = bodies
+            .iter()
+            .map(|body| {
+                json!({ "timestampMs": 2, "service": "checkout", "severity": "warn", "body": body })
+            })
+            .collect();
+        serde_json::to_vec(&records).expect("json")
+    };
+    let ingest = async |payload: Vec<u8>| {
+        let (head, _) = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/logs HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            ),
+            &payload,
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    };
+    let open = |last_event_id: Option<&str>| {
+        let header = last_event_id.map_or(String::new(), |id| format!("Last-Event-ID: {id}\r\n"));
+        async move {
+            let mut tail = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            tail.write_all(
+                format!("GET /api/tail?q=%22timeout%22 HTTP/1.1\r\nHost: t\r\n{header}\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("subscribe");
+            tail
+        }
+    };
+
+    let mut first = open(None).await;
+    let mut buf = Vec::new();
+    let preamble = read_until(&mut first, &mut buf, 0, b": lumen-pulse live tail").await;
+    assert!(
+        String::from_utf8_lossy(&buf[..preamble]).contains("\nid: 0:1\n"),
+        "starts after the stored log"
+    );
+    ingest(post_logs(&["timeout one", "unrelated"])).await;
+    let at = read_until(&mut first, &mut buf, preamble, b"event: log\n").await;
+    let frame = String::from_utf8_lossy(&buf[..at]).into_owned();
+    assert!(frame.ends_with("id: 0:2\n"), "{frame}");
+    drop(first);
+
+    // Missed while disconnected: two matching logs among others.
+    ingest(post_logs(&["timeout two", "fine", "timeout three"])).await;
+
+    let mut resumed = open(Some("0:2")).await;
+    let mut buf = Vec::new();
+    let preamble = read_until(&mut resumed, &mut buf, 0, b": lumen-pulse live tail").await;
+    let two = read_until(&mut resumed, &mut buf, preamble, b"event: log\n").await;
+    assert_eq!(sse_data(&buf, two)["body"], "timeout two");
+    let three = read_until(&mut resumed, &mut buf, two + 1, b"event: log\n").await;
+    assert_eq!(sse_data(&buf, three)["body"], "timeout three");
+    let caught_up = read_until(&mut resumed, &mut buf, three, b"\nid: 0:6\n\n").await;
+    ingest(post_logs(&["timeout four"])).await;
+    let four = read_until(&mut resumed, &mut buf, caught_up, b"event: log\n").await;
+    assert_eq!(sse_data(&buf, four)["body"], "timeout four");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    assert_eq!(text.matches("event: log\n").count(), 3, "{text}");
+    assert!(!text.contains("lagged"), "{text}");
+
+    // A malformed cursor is ignored: the stream just goes live.
+    let mut fresh = open(Some("garbage")).await;
+    let mut buf = Vec::new();
+    let preamble = read_until(&mut fresh, &mut buf, 0, b": lumen-pulse live tail").await;
+    assert!(String::from_utf8_lossy(&buf[..preamble]).contains("\nid: 0:7\n"));
+
+    stop_tx.send(()).expect("stop");
+    server.await.expect("join").expect("serve");
+}
+
+/// `--ingest-token` guards OTLP ingestion before its body is read; `--read-token` guards the
+/// query API and live tail, which accept the bearer token or the console's session cookie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_guard_ingestion_and_reads() {
+    use crate::auth::{Auth, AuthConfig};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shared: SharedStore = Arc::new(Mutex::new(PulseStore::open_in_memory().expect("store")));
+    let auth = Auth::new(AuthConfig {
+        ingest_token: Some("ingest-123".to_owned()),
+        read_token: Some("read-456".to_owned()),
+    })
+    .expect("auth");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with_auth(
+        listener,
+        Arc::clone(&shared),
+        auth,
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+    let exchange = async |head: String, body: &[u8]| {
+        http_exchange(
+            addr,
+            &format!("{head}Host: t\r\nConnection: close\r\n\r\n"),
+            body,
+        )
+        .await
+    };
+    let spans = br#"[{"traceId":"t","spanId":"s","service":"a","name":"n","status":"ok","startedAtMs":1,"durationMs":1}]"#;
+    let post_spans = |auth: &str| {
+        format!(
+            "POST /v1/traces HTTP/1.1\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n{auth}",
+            spans.len()
+        )
+    };
+
+    let (head, body) = exchange(post_spans(""), spans).await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("www-authenticate: bearer realm=\"lumen-pulse ingest\""),
+        "{head}"
+    );
+    assert!(lower.contains("access-control-allow-origin: *"), "{head}");
+    assert!(String::from_utf8_lossy(&body).contains("ingest token"));
+    let (head, _) = exchange(post_spans("Authorization: Bearer read-456\r\n"), spans).await;
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "the read token does not ingest: {head}"
+    );
+    let (head, _) = exchange(post_spans("Authorization: Bearer ingest-123\r\n"), spans).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    // Preflights, beacons, and liveness stay open.
+    let (head, _) = exchange("OPTIONS /v1/traces HTTP/1.1\r\n".to_owned(), b"").await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("authorization, content-type"),
+        "{head}"
+    );
+    let beacon = br#"[{"timestampMs":1,"route":"/","metric":"LCP","value":1.0}]"#;
+    let (head, _) = exchange(
+        format!(
+            "POST /v1/rum HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n",
+            beacon.len()
+        ),
+        beacon,
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    let (head, _) = exchange("GET /healthz HTTP/1.1\r\n".to_owned(), b"").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    // Reads: refused without credentials, allowed with the bearer token.
+    for target in ["/api/spans", "/api/stats", "/api/tail", "/api/heatmap"] {
+        let (head, _) = exchange(format!("GET {target} HTTP/1.1\r\n"), b"").await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{target}: {head}");
+    }
+    let (head, body) = exchange(
+        "GET /api/spans HTTP/1.1\r\nAuthorization: Bearer read-456\r\n".to_owned(),
+        b"",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let spans: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(spans["spans"].as_array().map(Vec::len), Some(1));
+
+    // The console's sign-in: status, a wrong token, then a session cookie.
+    let (head, body) = exchange("GET /api/session HTTP/1.1\r\n".to_owned(), b"").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let status: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(status, json!({ "required": true, "authenticated": false }));
+    let sign_in = |token: &str| {
+        let body = json!({ "token": token }).to_string();
+        (
+            format!(
+                "POST /api/session HTTP/1.1\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n",
+                body.len()
+            ),
+            body,
+        )
+    };
+    let (head, body) = sign_in("nope");
+    let (head, _) = exchange(head, body.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(!head.to_ascii_lowercase().contains("set-cookie"), "{head}");
+    let (head, body) = sign_in("read-456");
+    let (head, _) = exchange(head, body.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let cookie_line = head
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .expect("set-cookie");
+    assert!(cookie_line.contains("HttpOnly"), "{cookie_line}");
+    assert!(cookie_line.contains("SameSite=Strict"), "{cookie_line}");
+    assert!(cookie_line.contains("Path=/api"), "{cookie_line}");
+    let pair = cookie_line
+        .split_once(':')
+        .map(|(_, v)| v.trim())
+        .and_then(|v| v.split(';').next())
+        .expect("cookie pair")
+        .to_owned();
+    let with_cookie = |target: &str| format!("GET {target} HTTP/1.1\r\nCookie: {pair}\r\n");
+    let (head, body) = exchange(with_cookie("/api/session"), b"").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let status: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(status["authenticated"], true);
+    let (head, _) = exchange(with_cookie("/api/stats"), b"").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    // The live tail accepts the cookie too (`EventSource` sends it).
+    let mut tail = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    tail.write_all(
+        with_cookie("/api/tail")
+            .replace("\r\n", "\r\nHost: t\r\n")
+            .as_bytes(),
+    )
+    .await
+    .expect("subscribe");
+    tail.write_all(b"\r\n").await.expect("end of head");
+    let mut buf = Vec::new();
+    read_until(&mut tail, &mut buf, 0, b": lumen-pulse live tail").await;
+    assert!(buf.starts_with(b"HTTP/1.1 200"));
+    drop(tail);
+    // Signing out clears the cookie.
+    let (head, _) = exchange("DELETE /api/session HTTP/1.1\r\n".to_owned(), b"").await;
+    assert!(head.contains("Max-Age=0"), "{head}");
+
+    stop_tx.send(()).expect("stop");
+    server.await.expect("join").expect("serve");
 }

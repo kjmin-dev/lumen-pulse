@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lumen_pulse_storage::{LogRecord, PulseStore, SpanRecord, StorageError};
+use lumen_pulse_storage::{HeatmapWindow, LogRecord, PulseStore, SpanRecord, StorageError};
 use serde_json::json;
 
 pub const SPAN_BATCH: usize = 5_000;
@@ -20,6 +20,10 @@ pub const RSS_GATE_KIB: u64 = 25 * 1024;
 pub const TAIL_LOAD_PER_SEC: usize = 2_000;
 /// Live-tail gate: p99 ingest-to-stream latency.
 pub const TAIL_GATE_P99_MS: f64 = 25.0;
+/// Latency-heatmap gate: p95 of `GET /api/heatmap`'s computation over an hour of spans.
+pub const HEATMAP_GATE_P95_MS: f64 = 250.0;
+/// Heatmap computations timed (half unfiltered, half `service:` filtered).
+const HEATMAP_RUNS: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
@@ -29,6 +33,8 @@ pub struct BenchOptions {
     pub measure_rss: bool,
     /// Seconds of live-tail load; 0 skips the gate.
     pub tail_seconds: u64,
+    /// Spans over one hour for the latency-heatmap gate; 0 skips it.
+    pub heatmap_spans: usize,
 }
 
 struct Gate {
@@ -52,6 +58,12 @@ pub fn run(options: &BenchOptions) -> Result<bool, Box<dyn std::error::Error>> {
         options.log_rows,
         options.fts_queries,
     )?);
+    if options.heatmap_spans > 0 {
+        gates.push(latency_heatmap(
+            &dir.path().join("heatmap.db"),
+            options.heatmap_spans,
+        )?);
+    }
     if options.tail_seconds > 0 {
         gates.push(live_tail(
             &dir.path().join("tail.db"),
@@ -221,6 +233,77 @@ fn fts_log_filter(db: &Path, rows: usize, queries: usize) -> Result<Gate, Storag
         measured: format!("p95 {p95:.2} ms (p50 {:.2} ms)", percentile(&timings, 50)),
         target: format!("p95 <= {FTS_GATE_P95_MS} ms"),
         passed: p95 <= FTS_GATE_P95_MS && matched > 0,
+    })
+}
+
+/// `GET /api/heatmap` over one hour of spans (120 columns of 30 s): the whole hour, and one of
+/// five services, timed on the storage call the route makes.
+fn latency_heatmap(db: &Path, spans: usize) -> Result<Gate, Box<dyn std::error::Error>> {
+    const HOUR_MS: i64 = 3_600_000;
+    const T0: i64 = 1_764_590_000_000;
+    let mut store = PulseStore::open(db)?;
+    let services = ["checkout", "catalog", "payments", "frontend", "auth"];
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for chunk in 0..spans.div_ceil(SPAN_BATCH) {
+        let batch: Vec<SpanRecord> = (chunk * SPAN_BATCH..((chunk + 1) * SPAN_BATCH).min(spans))
+            .map(|n| {
+                // Log-uniform latencies from 50 µs to ~3 s, plus a slow tail on one route.
+                let r = next();
+                let exponent = 4.0 + (r % 10_000) as f64 / 10_000.0 * 7.0;
+                let mut duration_ms = 10_f64.powf(exponent) / 200_000.0;
+                if n % 1_000 == 0 {
+                    duration_ms *= 20.0;
+                }
+                SpanRecord {
+                    trace_id: format!("{:032x}", n / 4),
+                    span_id: format!("{n:016x}"),
+                    parent_span_id: None,
+                    service: services[n % services.len()].to_owned(),
+                    name: format!("GET /api/items/{}", n % 50),
+                    status: if n.is_multiple_of(97) { "error" } else { "ok" }.to_owned(),
+                    started_at_ms: T0 + (n as i64 * HOUR_MS) / spans as i64,
+                    duration_ms,
+                    attributes: json!({}),
+                }
+            })
+            .collect();
+        store.ingest_spans(&batch)?;
+    }
+    let window = HeatmapWindow {
+        from_ms: T0,
+        to_ms: T0 + HOUR_MS,
+        columns: 120,
+    };
+    let all = lumen_pulse_query::parse_query("")?;
+    let one = lumen_pulse_query::parse_query("service:payments")?;
+    // Warm-up (page cache, statement cache) is excluded.
+    let warm = store.latency_heatmap(&all, window)?;
+    let mut timings = Vec::with_capacity(HEATMAP_RUNS);
+    let mut cells = 0;
+    for run in 0..HEATMAP_RUNS {
+        let query = if run % 2 == 0 { &all } else { &one };
+        let started = Instant::now();
+        let heat = store.latency_heatmap(query, window)?;
+        timings.push(started.elapsed().as_secs_f64() * 1_000.0);
+        cells = cells.max(heat.exemplars.len());
+    }
+    timings.sort_by(f64::total_cmp);
+    let p95 = percentile(&timings, 95);
+    Ok(Gate {
+        name: "Latency heatmap",
+        workload: format!(
+            "{} spans over 1h, file-backed WAL; 120 columns x {} rows ({cells} exemplars), all and one service",
+            warm.total, warm.rows
+        ),
+        measured: format!("p95 {p95:.1} ms (p50 {:.1} ms)", percentile(&timings, 50)),
+        target: format!("p95 <= {HEATMAP_GATE_P95_MS} ms"),
+        passed: warm.total == spans as u64 && p95 <= HEATMAP_GATE_P95_MS,
     })
 }
 

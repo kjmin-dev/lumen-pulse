@@ -28,10 +28,12 @@ function textOf(event: Event): string {
 }
 
 /**
- * Streams `GET /api/tail?q=<query>` through `EventSource` (which reconnects on its own after
- * network errors); `null` streams nothing. Records are batched into one state update per
- * animation frame, so a 2,000 events/sec stream renders at display rate and each record appears
- * within one frame.
+ * Streams `GET /api/tail?q=<query>` through `EventSource`; `null` streams nothing. After a
+ * network error or server restart `EventSource` reconnects on its own and sends the last frame
+ * id as `Last-Event-ID`, and the server first replays the matching records committed in between
+ * (anything beyond its replay limit arrives as `lagged`), so a reconnect leaves no silent gap.
+ * Records are batched into one state update per animation frame, so a 2,000 events/sec stream
+ * renders at display rate and each record appears within one frame.
  *
  * One hook instance serves one stream: mount it in a component keyed by the query (as
  * `LiveTail` does) so a new query or a restarted stream starts from empty state and fresh keys.

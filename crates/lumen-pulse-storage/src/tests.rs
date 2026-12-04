@@ -497,6 +497,80 @@ fn migrates_v0_databases_in_place() {
     assert_eq!(reopened.counts().expect("counts"), (2, 1, 0));
 }
 
+fn span_indexes(path: &Path) -> Vec<String> {
+    let conn = Connection::open(path).expect("db");
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'spans' AND sql IS NOT NULL ORDER BY name")
+        .expect("indexes");
+    stmt.query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("names")
+}
+
+/// v2 had `idx_spans_time (started_at_ms DESC)`; v3 swaps it for indexes covering durations.
+#[test]
+fn migrates_v2_databases_to_covering_heatmap_indexes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("v2.db");
+    {
+        let mut store = PulseStore::open(&path).expect("open");
+        store
+            .ingest_spans(&[span("t1", "s1", None, 5)])
+            .expect("ingest");
+    }
+    {
+        let conn = Connection::open(&path).expect("db");
+        conn.execute_batch(
+            "DROP INDEX idx_spans_time_duration;
+             DROP INDEX idx_spans_service_time;
+             CREATE INDEX idx_spans_time ON spans(started_at_ms DESC);
+             PRAGMA user_version = 2;",
+        )
+        .expect("v2 layout");
+    }
+    assert!(span_indexes(&path).contains(&"idx_spans_time".to_owned()));
+
+    let store = PulseStore::open(&path).expect("migrate");
+    assert_eq!(store.schema_version().expect("version"), 3);
+    assert_eq!(
+        span_indexes(&path),
+        [
+            "idx_spans_service_status",
+            "idx_spans_service_time",
+            "idx_spans_time_duration"
+        ]
+    );
+    assert_eq!(store.query_spans("service:checkout").expect("dsl").len(), 1);
+
+    // The heatmap scans read only the covering indexes.
+    let plan = |sql: &str| -> String {
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plan");
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan")
+            .join("; ")
+    };
+    let all = plan(
+        "SELECT rowid, started_at_ms, duration_us FROM spans WHERE (1 = 1) AND started_at_ms >= 0 AND started_at_ms < 9",
+    );
+    assert!(
+        all.contains("COVERING INDEX idx_spans_time_duration"),
+        "{all}"
+    );
+    let one = plan(
+        "SELECT rowid, started_at_ms, duration_us FROM spans WHERE (service = 'a') AND started_at_ms >= 0 AND started_at_ms < 9",
+    );
+    assert!(
+        one.contains("COVERING INDEX idx_spans_service_time"),
+        "{one}"
+    );
+}
+
 #[test]
 fn refuses_databases_from_a_newer_schema() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -692,4 +766,262 @@ fn in_memory_span_matching_agrees_with_sql() {
         in_memory.sort();
         assert_eq!(in_memory, via_sql, "query `{dsl}`");
     }
+}
+
+#[test]
+fn latency_rows_are_eighths_of_a_doubling() {
+    assert_eq!(latency_row(0), 0, "sub-microsecond spans count as 1 µs");
+    assert_eq!(latency_row(1), 0);
+    assert_eq!(latency_row(2), 8);
+    assert_eq!(latency_row(1_024), 80);
+    assert_eq!(latency_row(1_000), 79, "1 ms");
+    assert_eq!(latency_row(u64::MAX), 63 * 8 + 7);
+    // Every duration lies in its row: [lower(row), lower(row + 1)).
+    let mut previous = 0;
+    for us in (1..200_000_u64).chain([1 << 20, (1 << 20) + 1, 999_999_999, 1 << 40]) {
+        let row = latency_row(us);
+        assert!(row >= previous, "monotonic at {us}");
+        previous = row;
+        #[allow(clippy::cast_precision_loss)]
+        let d = us as f64;
+        assert!(
+            row_lower_us(row) <= d * (1.0 + 1e-12),
+            "{us} below row {row}"
+        );
+        assert!(d < row_lower_us(row + 1), "{us} above row {row}");
+    }
+}
+
+#[test]
+fn heatmap_windows_snap_to_round_columns() {
+    let window = |from_ms, to_ms, columns| HeatmapWindow {
+        from_ms,
+        to_ms,
+        columns,
+    };
+    // 15 minutes in ~120 columns: 7.5 s wanted, 10 s columns aligned to a multiple of 10 s.
+    assert_eq!(
+        window(1_000_003, 1_000_003 + 900_000, 120).layout(),
+        Ok((10_000, 1_000_000, 91))
+    );
+    assert_eq!(window(0, 3_600_000, 60).layout(), Ok((60_000, 0, 60)));
+    assert_eq!(window(0, 1, 720).layout(), Ok((1_000, 0, 1)));
+    assert_eq!(window(5, 5, 10).layout(), Err(HeatmapWindowError::Empty));
+    assert_eq!(
+        window(0, MAX_HEATMAP_RANGE_MS + 1, 10).layout(),
+        Err(HeatmapWindowError::TooLong)
+    );
+    assert_eq!(window(0, 10, 0).layout(), Err(HeatmapWindowError::Columns));
+    assert_eq!(
+        window(0, 10, MAX_HEATMAP_COLUMNS + 1).layout(),
+        Err(HeatmapWindowError::Columns)
+    );
+    // A 31-day range at the coarsest step stays within the column cap.
+    let (_, _, count) = window(0, MAX_HEATMAP_RANGE_MS, 1).layout().expect("layout");
+    assert!(count <= MAX_HEATMAP_COLUMNS + 1);
+}
+
+#[test]
+fn heatmap_counts_spans_per_column_and_latency_row_with_slowest_exemplars() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    let t0 = 1_764_590_000_000;
+    let at = |trace: &str, service: &str, started_at_ms: i64, duration_ms: f64| SpanRecord {
+        trace_id: trace.to_owned(),
+        span_id: "s".to_owned(),
+        parent_span_id: None,
+        service: service.to_owned(),
+        name: format!("GET /{trace}"),
+        status: if duration_ms > 100.0 { "error" } else { "ok" }.to_owned(),
+        started_at_ms,
+        duration_ms,
+        attributes: json!({}),
+    };
+    store
+        .ingest_spans(&[
+            at("fast-a", "checkout", t0, 1.024),
+            at("fast-b", "checkout", t0 + 1_000, 1.024),
+            at("fast-c", "checkout", t0 + 2_000, 1.05), // same row as 1.024 ms
+            at("slow", "checkout", t0 + 3_000, 512.0),
+            at("next", "checkout", t0 + 10_000, 0.002),
+            at("other", "auth", t0 + 4_000, 2048.0),
+            at("before", "checkout", t0 - 1, 9.0),
+            at("after", "checkout", t0 + 20_000, 9.0), // `to` is exclusive
+        ])
+        .expect("ingest");
+
+    let window = HeatmapWindow {
+        from_ms: t0,
+        to_ms: t0 + 20_000,
+        columns: 2,
+    };
+    let q = lumen_pulse_query::parse_query("service:checkout | limit 1").expect("parse");
+    let heat = store.latency_heatmap(&q, window).expect("heatmap");
+    assert_eq!(
+        (heat.start_ms, heat.column_ms, heat.columns),
+        (t0, 10_000, 2)
+    );
+    assert_eq!(heat.rows_per_octave, 8);
+    assert_eq!(
+        heat.total, 5,
+        "`| limit` does not apply; auth and out-of-window spans excluded"
+    );
+    // Fastest 2 µs (row 8), slowest 512 ms = 2^19 µs... rows from 8 to latency_row(512_000).
+    assert_eq!(heat.row_min, 8);
+    let slow_row = latency_row(512_000);
+    assert_eq!(heat.rows, u32::try_from(slow_row - 8 + 1).expect("rows"));
+    assert_eq!(heat.counts.len(), 2 * heat.rows as usize);
+    assert_eq!(
+        heat.counts.iter().map(|&c| u64::from(c)).sum::<u64>(),
+        heat.total
+    );
+    let cell = |column: u32, us: u64| {
+        heat.counts[column as usize * heat.rows as usize
+            + usize::try_from(latency_row(us) - heat.row_min).expect("row")]
+    };
+    assert_eq!(cell(0, 1_024), 3);
+    assert_eq!(cell(0, 512_000), 1);
+    assert_eq!(cell(1, 2), 1);
+
+    // One exemplar per non-empty cell, column-major and fastest row first; the slowest span of
+    // the cell (`fast-c`, 1.05 ms) wins.
+    let summary: Vec<(u32, &str, f64)> = heat
+        .exemplars
+        .iter()
+        .map(|e| (e.column, e.trace_id.as_str(), e.duration_ms))
+        .collect();
+    assert_eq!(
+        summary,
+        [(0, "fast-c", 1.05), (0, "slow", 512.0), (1, "next", 0.002)]
+    );
+    let slow = &heat.exemplars[1];
+    assert_eq!(
+        (
+            slow.row,
+            slow.status.as_str(),
+            slow.name.as_str(),
+            slow.started_at_ms
+        ),
+        (
+            u32::try_from(slow_row - 8).expect("row"),
+            "error",
+            "GET /slow",
+            t0 + 3_000
+        )
+    );
+
+    // Ties keep the latest span; an empty selection has no rows.
+    store
+        .ingest_spans(&[at("fast-d", "checkout", t0 + 5_000, 1.05)])
+        .expect("ingest");
+    let heat = store.latency_heatmap(&q, window).expect("heatmap");
+    assert_eq!(heat.exemplars[0].trace_id, "fast-d");
+    let none = lumen_pulse_query::parse_query("service:nobody").expect("parse");
+    let empty = store.latency_heatmap(&none, window).expect("heatmap");
+    assert_eq!((empty.rows, empty.row_min, empty.total), (0, 0, 0));
+    assert_eq!((empty.counts.len(), empty.exemplars.len()), (0, 0));
+
+    // DSL predicates narrow the matrix exactly like `/api/spans`.
+    let errors = lumen_pulse_query::parse_query("status:error duration:>100ms").expect("parse");
+    let heat = store.latency_heatmap(&errors, window).expect("heatmap");
+    assert_eq!(heat.total, 2, "slow checkout + auth");
+}
+
+#[test]
+fn heatmap_exemplars_cover_the_slowest_cells_of_each_column() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    // 14 spans in one column, each a doubling slower (14 rows 8 apart).
+    let spans: Vec<SpanRecord> = (0..14_u32)
+        .map(|i| SpanRecord {
+            trace_id: format!("t{i}"),
+            duration_ms: f64::from(1_u32 << i) / 1_000.0,
+            ..span("x", "s", None, 1_000)
+        })
+        .collect();
+    store.ingest_spans(&spans).expect("ingest");
+    let window = HeatmapWindow {
+        from_ms: 0,
+        to_ms: 2_000,
+        columns: 1,
+    };
+    let heat = store
+        .latency_heatmap(&lumen_pulse_query::parse_query("").expect("parse"), window)
+        .expect("heatmap");
+    assert_eq!((heat.total, heat.rows), (14, 13 * 8 + 1));
+    let traces: Vec<&str> = heat.exemplars.iter().map(|e| e.trace_id.as_str()).collect();
+    assert_eq!(traces.len(), EXEMPLAR_CELLS_PER_COLUMN);
+    assert_eq!(
+        traces,
+        [
+            "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13"
+        ]
+    );
+    assert_eq!(heat.exemplars[9].row, heat.rows - 1);
+}
+
+/// A live tail that reconnects replays what it missed from these cursors.
+#[test]
+fn replays_matching_records_after_a_cursor() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    assert_eq!(store.max_rowids().expect("max"), (0, 0));
+    let spans: Vec<SpanRecord> = (0..6)
+        .map(|i| SpanRecord {
+            service: if i % 2 == 0 { "checkout" } else { "auth" }.to_owned(),
+            ..span(&format!("t{i}"), "s", None, i)
+        })
+        .collect();
+    let span_ids = store.ingest_spans_with_rowids(&spans).expect("ingest");
+    assert_eq!(span_ids, [1, 2, 3, 4, 5, 6]);
+    let log_ids = store
+        .ingest_logs_with_rowids(&[
+            log(1, None, "deadline exceeded"),
+            log(2, None, "all good"),
+            log(3, None, "Deadline-Exceeded again"),
+        ])
+        .expect("ingest");
+    assert_eq!(log_ids, [1, 2, 3]);
+    assert_eq!(store.max_rowids().expect("max"), (6, 3));
+
+    let checkout = lumen_pulse_query::parse_query("service:checkout | limit 1").expect("parse");
+    let replay = store.spans_after(&checkout, 1, 6, 10).expect("replay");
+    let got: Vec<(i64, &str)> = replay
+        .records
+        .iter()
+        .map(|(id, s)| (*id, s.trace_id.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [(3, "t2"), (5, "t4")],
+        "after 1, up to 6, oldest first; | limit ignored"
+    );
+    assert_eq!(replay.skipped, 0);
+    // Only the newest `limit`, with the rest counted.
+    let replay = store.spans_after(&checkout, 0, 6, 2).expect("replay");
+    assert_eq!(
+        replay.records.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [3, 5]
+    );
+    assert_eq!(replay.skipped, 1);
+    // `upto` bounds the replay (records past it stream live).
+    let replay = store.spans_after(&checkout, 0, 4, 10).expect("replay");
+    assert_eq!(
+        replay.records.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [1, 3]
+    );
+
+    let phrase = lumen_pulse_query::parse_query(r#""deadline exceeded""#).expect("parse");
+    let replay = store.logs_after(&phrase, 0, 3, 10).expect("replay");
+    let bodies: Vec<(i64, &str)> = replay
+        .records
+        .iter()
+        .map(|(id, l)| (*id, l.body.as_str()))
+        .collect();
+    assert_eq!(
+        bodies,
+        [(1, "deadline exceeded"), (3, "Deadline-Exceeded again")]
+    );
+    assert_eq!(replay.records[0].1.severity, "INFO");
+    assert_eq!(
+        store.logs_after(&phrase, 3, 3, 10).expect("replay").records,
+        []
+    );
 }

@@ -41,6 +41,46 @@ export interface TraceDetail {
   readonly logs: readonly LogRecord[];
 }
 
+/** The slowest span of one heatmap cell (`GET /api/heatmap`). */
+export interface HeatmapExemplar {
+  readonly column: number;
+  /** Row index into the heatmap (`0..rows`). */
+  readonly row: number;
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly service: string;
+  readonly name: string;
+  readonly status: string;
+  readonly startedAtMs: number;
+  readonly durationMs: number;
+}
+
+/**
+ * `GET /api/heatmap`: span counts per time column × latency row. Row `r` covers durations
+ * `[2^((rowMin + r) / rowsPerOctave), 2^((rowMin + r + 1) / rowsPerOctave))` µs.
+ */
+export interface LatencyHeatmap {
+  readonly startMs: number;
+  readonly columnMs: number;
+  readonly columns: number;
+  readonly rowsPerOctave: number;
+  readonly rowMin: number;
+  readonly rows: number;
+  /** `columns * rows` counts, column after column, each from the fastest row up. */
+  readonly counts: readonly number[];
+  readonly total: number;
+  /** Slowest span of the slowest non-empty cells of each column. */
+  readonly exemplars: readonly HeatmapExemplar[];
+}
+
+/** A heatmap selection: `[fromMs, toMs)` × durations `[minUs, maxUs)`. */
+export interface SpanBounds {
+  readonly fromMs: number;
+  readonly toMs: number;
+  readonly minUs: number;
+  readonly maxUs: number;
+}
+
 export interface StoreStats {
   readonly spans: number;
   readonly logs: number;
@@ -63,16 +103,32 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const unauthorizedListeners = new Set<() => void>();
+
 /**
- * GETs a same-origin `/api/*` route (proxied to `lumen-pulse serve` by the Vite dev server)
- * and unwraps `{ "error": "..." }` bodies into {@link ApiError}s.
+ * Calls `listener` whenever an `/api/*` request is refused with `401` (the server requires
+ * `--read-token` and the session is missing or expired, e.g. after a restart). Returns the
+ * unsubscribe function.
  */
-async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit & { signal: AbortSignal },
+): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(path, { signal, headers: { accept: 'application/json' } });
+    response = await fetch(path, {
+      ...init,
+      headers: { accept: 'application/json', ...init.headers },
+    });
   } catch (error) {
-    if (signal.aborted) throw error;
+    if (init.signal.aborted) throw error;
     throw new ApiError(0, 'Cannot reach lumen-pulse. Start it with `lumen-pulse serve`.');
   }
   const body: unknown = await response.json().catch(() => null);
@@ -81,9 +137,43 @@ async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
       isRecord(body) && typeof body['error'] === 'string'
         ? body['error']
         : `HTTP ${response.status}`;
+    if (response.status === 401 && path !== '/api/session') {
+      for (const listener of unauthorizedListeners) listener();
+    }
     throw new ApiError(response.status, message);
   }
   return body as T;
+}
+
+/**
+ * GETs a same-origin `/api/*` route (proxied to `lumen-pulse serve` by the Vite dev server)
+ * and unwraps `{ "error": "..." }` bodies into {@link ApiError}s.
+ */
+function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
+  return requestJson<T>(path, { signal });
+}
+
+/** `GET /api/session`: whether the server needs a sign-in and whether this browser has one. */
+export interface SessionStatus {
+  readonly required: boolean;
+  readonly authenticated: boolean;
+}
+
+export function fetchSession(signal: AbortSignal): Promise<SessionStatus> {
+  return getJson<SessionStatus>('/api/session', signal);
+}
+
+/**
+ * `POST /api/session`: exchanges the server's read token for an `HttpOnly` session cookie
+ * (never readable by scripts, sent with every `/api/*` request including `EventSource`).
+ */
+export function signIn(token: string, signal: AbortSignal): Promise<SessionStatus> {
+  return requestJson<SessionStatus>('/api/session', {
+    method: 'POST',
+    signal,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
 }
 
 export function fetchSpans(dsl: string, signal: AbortSignal): Promise<readonly SpanRecord[]> {
@@ -91,6 +181,39 @@ export function fetchSpans(dsl: string, signal: AbortSignal): Promise<readonly S
     `/api/spans?${new URLSearchParams({ q: dsl })}`,
     signal,
   ).then((r) => r.spans);
+}
+
+/** Spans matching `dsl` inside a heatmap selection, slowest first. */
+export function fetchSpansWithin(
+  dsl: string,
+  bounds: SpanBounds,
+  signal: AbortSignal,
+): Promise<readonly SpanRecord[]> {
+  const params = new URLSearchParams({
+    q: dsl,
+    from: String(bounds.fromMs),
+    to: String(bounds.toMs),
+    minUs: String(bounds.minUs),
+    maxUs: String(bounds.maxUs),
+    sort: 'slowest',
+  });
+  return getJson<{ spans: SpanRecord[] }>(`/api/spans?${params}`, signal).then((r) => r.spans);
+}
+
+export function fetchHeatmap(
+  dsl: string,
+  fromMs: number,
+  toMs: number,
+  columns: number,
+  signal: AbortSignal,
+): Promise<LatencyHeatmap> {
+  const params = new URLSearchParams({
+    q: dsl,
+    from: String(Math.floor(fromMs)),
+    to: String(Math.ceil(toMs)),
+    columns: String(columns),
+  });
+  return getJson<LatencyHeatmap>(`/api/heatmap?${params}`, signal);
 }
 
 export function fetchLogs(dsl: string, signal: AbortSignal): Promise<readonly LogRecord[]> {

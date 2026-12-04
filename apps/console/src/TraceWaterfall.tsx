@@ -1,6 +1,6 @@
-import { useMemo } from 'react';
-import { fetchTrace, type JsonValue } from './api.js';
-import { useResource } from './useResource.js';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { JsonValue, TraceDetail } from './api.js';
+import { cachedTrace, loadTrace } from './traceCache.js';
 import {
   buildWaterfall,
   formatDuration,
@@ -14,20 +14,70 @@ function formatAttribute(value: JsonValue): string {
   return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
+interface TraceState {
+  readonly data: TraceDetail | null;
+  readonly error: string | null;
+  /** Whether the first render already had the trace (prefetched into the cache). */
+  readonly prefetched: boolean;
+}
+
+/**
+ * The trace, from the cache when it is there (a prefetched heatmap exemplar renders in the same
+ * commit as the selection that opened it), otherwise loaded once. Mount one per trace id.
+ */
+function useTrace(traceId: string): TraceState & { readonly loading: boolean } {
+  const [state, setState] = useState<TraceState>(() => {
+    const data = cachedTrace(traceId) ?? null;
+    return { data, error: null, prefetched: data !== null };
+  });
+  useEffect(() => {
+    if (cachedTrace(traceId)) return undefined;
+    let live = true;
+    loadTrace(traceId).then(
+      (data) => {
+        if (live) setState({ data, error: null, prefetched: false });
+      },
+      (error: unknown) => {
+        if (!live) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setState({ data: null, error: message, prefetched: false });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [traceId]);
+  return { ...state, loading: state.data === null && state.error === null };
+}
+
 /** Span tree on a shared time axis plus the logs correlated to the trace by `traceId`. */
 export function TraceWaterfall({
   traceId,
+  highlightSpanId,
   onClose,
+  onPainted,
 }: {
   readonly traceId: string;
+  /** A span to mark (the heatmap exemplar that opened the trace). */
+  readonly highlightSpanId?: string | null;
   readonly onClose: () => void;
+  /** Called once, in the commit that first shows the span rows (before the browser paints). */
+  readonly onPainted?: (() => void) | undefined;
 }) {
-  const trace = useResource(traceId, (signal) => fetchTrace(traceId, signal));
+  const trace = useTrace(traceId);
   const waterfall = useMemo(() => buildWaterfall(trace.data?.spans ?? []), [trace.data]);
+  const painted = useRef(false);
+  const hasRows = waterfall.rows.length > 0;
+  useLayoutEffect(() => {
+    if (!hasRows || painted.current) return;
+    painted.current = true;
+    onPainted?.();
+  }, [hasRows, onPainted]);
 
   return (
     <section
       aria-label="Trace waterfall"
+      data-prefetched={trace.prefetched}
       className="space-y-3 rounded-xl border border-violet-900/60 bg-zinc-900/80 p-4"
     >
       <div className="flex items-center justify-between gap-3">
@@ -57,7 +107,11 @@ export function TraceWaterfall({
           {waterfall.rows.map((row) => (
             <div
               key={row.span.spanId}
-              className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-3 text-xs"
+              className={`grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-3 rounded text-xs ${
+                row.span.spanId === highlightSpanId
+                  ? 'bg-amber-500/10 ring-1 ring-amber-500/60'
+                  : ''
+              }`}
               title={Object.entries(row.span.attributes)
                 .filter(([k]) => !k.startsWith('otel.'))
                 .map(([k, v]) => `${k}=${formatAttribute(v)}`)

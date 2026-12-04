@@ -5,16 +5,20 @@
 //! | `POST /v1/traces`           | OTLP traces (Protobuf or JSON; gzip/zstd/deflate) or JSON array  |
 //! | `POST /v1/logs`             | OTLP logs (Protobuf or JSON; gzip/zstd/deflate) or JSON array    |
 //! | `POST /v1/rum`              | `@lumen-pulse/web` `RumCollector` beacon batches                  |
-//! | `GET /api/spans?q=`         | Pipe-filter DSL span search                                      |
+//! | `GET /api/spans?q=`         | Pipe-filter DSL span search (`from`/`to`/`minUs`/`maxUs`/`sort`)   |
 //! | `GET /api/logs?q=`          | Pipe-filter DSL log search (FTS5 for text terms)                 |
 //! | `GET /api/traces/{traceId}` | One trace's spans plus correlated logs                           |
 //! | `GET /api/rollups`          | 10s p50/p95/max buckets (`service`, `sinceMs`, `combined=true`)   |
+//! | `GET /api/heatmap?q=`       | Span counts per time column × log latency row, with exemplars    |
 //! | `GET /api/tail?q=&kind=`    | Server-Sent Events live tail of matching spans/logs ([`crate::tail`]) |
 //! | `GET /api/stats`            | Stored row counts                                                |
+//! | `/api/session`              | `GET` whether a sign-in is needed; `POST {token}` signs in; `DELETE` |
 //! | `GET /healthz`              | Liveness                                                         |
 //!
 //! Ingestion routes answer CORS preflights with `Access-Control-Allow-Origin: *` so browser SDKs
 //! can export cross-origin; `/api/*` stays same-origin (the console dev server proxies it).
+//! `--ingest-token` and `--read-token` put OTLP ingestion and `/api/*` behind tokens
+//! ([`crate::auth`]).
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -23,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_MAX_AGE, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap,
-    HeaderName, HeaderValue, RETRY_AFTER,
+    HeaderName, HeaderValue, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Either, Full, Limited};
@@ -33,13 +37,20 @@ use hyper_util::rt::TokioIo;
 use lumen_pulse_otlp::{
     Encoding, OtlpError, RPC_INTERNAL, RPC_INVALID_ARGUMENT, RPC_UNIMPLEMENTED,
 };
-use lumen_pulse_storage::{LogRecord, PulseStore, RumBeacon, SpanRecord, StorageError};
+use lumen_pulse_storage::{
+    HeatmapError, HeatmapWindow, LogRecord, PulseStore, RumBeacon, SpanBounds, SpanOrder,
+    SpanRecord, StorageError,
+};
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 
-use crate::tail::{SseBody, SubscribeError, TailHub, TailKind};
+use crate::auth::{Access, Auth, cleared_session_cookie};
+use crate::tail::{
+    Cursor, REPLAY_LIMIT, Sequencer, SseBody, SubscribeError, TailHub, TailKind, replay_frames,
+    replay_from,
+};
 
 /// Largest request body accepted on the wire (before `Content-Encoding` is undone).
 pub const MAX_BODY_BYTES: usize = 16 << 20;
@@ -48,17 +59,31 @@ pub const MAX_DECODED_BYTES: usize = 64 << 20;
 
 pub type SharedStore = Arc<Mutex<PulseStore>>;
 
-/// Everything a request handler needs: the store and the live-tail fan-out.
+/// Everything a request handler needs: the store, the live-tail fan-out, and access control.
 pub struct AppState {
     pub store: SharedStore,
     pub tail: TailHub,
+    pub auth: Auth,
 }
 
 impl AppState {
+    /// State over `store` with every route open (tests).
+    #[cfg(test)]
     pub fn new(store: SharedStore) -> Self {
+        Self::with_auth(store, Auth::disabled())
+    }
+
+    /// State over `store`; live-tail cursors continue from the rows it already holds.
+    pub fn with_auth(store: SharedStore, auth: Auth) -> Self {
+        let start = store
+            .lock()
+            .ok()
+            .and_then(|guard| guard.max_rowids().ok())
+            .map_or_else(Cursor::default, |(span, log)| Cursor { span, log });
         Self {
             store,
-            tail: TailHub::new(),
+            tail: TailHub::starting_at(start),
+            auth,
         }
     }
 }
@@ -89,13 +114,24 @@ pub type HttpResponse = Response<Full<Bytes>>;
 /// Body of every response: buffered, or a live-tail event stream.
 pub type ResponseBody = Either<Full<Bytes>, SseBody>;
 
-/// Accepts connections until `shutdown` resolves, then ends every live-tail stream.
+/// Accepts connections until `shutdown` resolves, then ends every live-tail stream. Every
+/// route is open.
 pub async fn serve(
     listener: TcpListener,
     store: SharedStore,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let state = Arc::new(AppState::new(store));
+    serve_with_auth(listener, store, Auth::disabled(), shutdown).await
+}
+
+/// [`serve`] with access control.
+pub async fn serve_with_auth(
+    listener: TcpListener,
+    store: SharedStore,
+    auth: Auth,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let state = Arc::new(AppState::with_auth(store, auth));
     tokio::pin!(shutdown);
     loop {
         let (stream, _) = tokio::select! {
@@ -154,9 +190,19 @@ async fn handle(
 ) -> Result<Response<ResponseBody>, Infallible> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
+    // Before the body is read: unauthenticated uploads are not buffered.
+    let access = state.auth.check(&parts.method, &path, &parts.headers);
+    if access != Access::Allowed {
+        return Ok(unauthorized(access).map(Either::Left));
+    }
     if path == "/api/tail" {
         let query = parse_query_string(parts.uri.query().unwrap_or(""));
-        return Ok(tail(&state.tail, &parts.method, &query));
+        let last_event_id = parts
+            .headers
+            .get(HeaderName::from_static("last-event-id"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(Cursor::parse);
+        return Ok(tail(&state, &parts.method, &query, last_event_id).await);
     }
     let body = match Limited::new(body, MAX_BODY_BYTES).collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -182,6 +228,9 @@ async fn handle(
             return Ok(response.map(Either::Left));
         }
     };
+    if path == "/api/session" {
+        return Ok(session(&state.auth, &parts.method, &parts.headers, &body).map(Either::Left));
+    }
     let request = ApiRequest {
         method: parts.method,
         path,
@@ -203,8 +252,16 @@ async fn handle(
     Ok(response.map(Either::Left))
 }
 
-/// `GET /api/tail?q=<dsl>&kind=all|spans|logs`: opens a live-tail event stream.
-pub fn tail(hub: &TailHub, method: &Method, query: &[(String, String)]) -> Response<ResponseBody> {
+/// `GET /api/tail?q=<dsl>&kind=all|spans|logs`: opens a live-tail event stream. With a
+/// `Last-Event-ID` cursor (an `EventSource` reconnecting), the stream first replays the matching
+/// records stored after it.
+pub async fn tail(
+    state: &Arc<AppState>,
+    method: &Method,
+    query: &[(String, String)],
+    last_event_id: Option<Cursor>,
+) -> Response<ResponseBody> {
+    let hub = &state.tail;
     let param = |name: &str| {
         query
             .iter()
@@ -231,8 +288,20 @@ pub fn tail(hub: &TailHub, method: &Method, query: &[(String, String)]) -> Respo
             ));
         }
     };
+    let replay_query = last_event_id.map(|_| parsed.clone());
     match hub.subscribe(parsed, kind) {
-        Ok(body) => {
+        Ok((mut body, start)) => {
+            if let (Some(last), Some(parsed)) = (last_event_id, replay_query) {
+                let store = Arc::clone(&state.store);
+                let replay = tokio::task::spawn_blocking(move || {
+                    replay(&store, &parsed, kind, replay_from(last, start), start)
+                })
+                .await;
+                // On a storage failure the stream still goes live, with a gap.
+                if let Ok(Ok(frames)) = replay {
+                    body.replay(frames);
+                }
+            }
             let mut response = Response::new(Either::Right(body));
             let headers = response.headers_mut();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -260,6 +329,100 @@ pub fn tail(hub: &TailHub, method: &Method, query: &[(String, String)]) -> Respo
             refuse(response)
         }
     }
+}
+
+/// `401` for a request without the token its route needs.
+fn unauthorized(access: Access) -> HttpResponse {
+    let (realm, message) = match access {
+        Access::IngestDenied => ("ingest", "missing or invalid ingest token"),
+        _ => ("read", "sign in with the read token"),
+    };
+    let mut response = json_reply(StatusCode::UNAUTHORIZED, &json!({ "error": message }));
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer realm=\"lumen-pulse {realm}\"")) {
+        headers.insert(WWW_AUTHENTICATE, value);
+    }
+    if access == Access::IngestDenied {
+        add_cors(headers);
+    }
+    response
+}
+
+#[derive(serde::Deserialize)]
+struct SignIn {
+    token: String,
+}
+
+/// `/api/session`: `GET` reports whether a sign-in is needed and present, `POST {"token":…}`
+/// exchanges the read token for the session cookie, `DELETE` clears it.
+fn session(auth: &Auth, method: &Method, headers: &HeaderMap, body: &Bytes) -> HttpResponse {
+    let status = |authenticated: bool| json!({ "required": auth.read_required(), "authenticated": authenticated });
+    let mut response = match *method {
+        Method::GET | Method::HEAD => {
+            json_reply(StatusCode::OK, &status(auth.read_allowed(headers)))
+        }
+        Method::POST => match serde_json::from_slice::<SignIn>(body) {
+            Err(err) => json_reply(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("expected {{\"token\": \"…\"}}: {err}") }),
+            ),
+            Ok(_) if !auth.read_required() => json_reply(StatusCode::OK, &status(true)),
+            Ok(sign_in) if auth.read_token_matches(&sign_in.token) => {
+                let mut ok = json_reply(StatusCode::OK, &status(true));
+                if let Ok(cookie) = HeaderValue::from_str(&auth.session_cookie()) {
+                    ok.headers_mut().insert(SET_COOKIE, cookie);
+                }
+                ok
+            }
+            Ok(_) => json_reply(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "invalid read token" }),
+            ),
+        },
+        Method::DELETE => {
+            let mut ok = json_reply(StatusCode::OK, &status(false));
+            if let Ok(cookie) = HeaderValue::from_str(&cleared_session_cookie()) {
+                ok.headers_mut().insert(SET_COOKIE, cookie);
+            }
+            ok
+        }
+        _ => method_not_allowed("GET, HEAD, POST, DELETE"),
+    };
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Replay frames of what `query` selects between `from` and `upto` ([`replay_frames`]).
+fn replay(
+    store: &Mutex<PulseStore>,
+    query: &lumen_pulse_query::ParsedQuery,
+    kind: TailKind,
+    from: Cursor,
+    upto: Cursor,
+) -> Result<Vec<Bytes>, String> {
+    let guard = store.lock().map_err(|_| "store lock poisoned".to_owned())?;
+    let spans = if kind == TailKind::Logs || from.span >= upto.span {
+        None
+    } else {
+        Some(
+            guard
+                .spans_after(query, from.span, upto.span, REPLAY_LIMIT)
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let logs = if kind == TailKind::Spans || from.log >= upto.log {
+        None
+    } else {
+        Some(
+            guard
+                .logs_after(query, from.log, upto.log, REPLAY_LIMIT)
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    drop(guard);
+    Ok(replay_frames(from, upto, spans, logs))
 }
 
 fn header_string(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
@@ -305,9 +468,8 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
 
     if req.method != Method::GET && req.method != Method::HEAD {
         return match path {
-            "/healthz" | "/api/spans" | "/api/logs" | "/api/rollups" | "/api/stats" => {
-                method_not_allowed("GET, HEAD")
-            }
+            "/healthz" | "/api/spans" | "/api/logs" | "/api/rollups" | "/api/heatmap"
+            | "/api/stats" => method_not_allowed("GET, HEAD"),
             p if p.starts_with("/api/traces/") => method_not_allowed("GET, HEAD"),
             _ => not_found(),
         };
@@ -315,10 +477,18 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
 
     match path {
         "/healthz" => json_reply(StatusCode::OK, &json!({ "ok": true })),
-        "/api/spans" => with_store(store, |s| {
-            s.query_spans(req.query_param("q").unwrap_or(""))
-                .map(|spans| json!({ "spans": spans }))
-        }),
+        "/api/spans" => {
+            let bounds = match span_bounds(req) {
+                Ok(bounds) => bounds,
+                Err(error) => {
+                    return json_reply(StatusCode::BAD_REQUEST, &json!({ "error": error }));
+                }
+            };
+            with_store(store, |s| {
+                s.query_spans_within(req.query_param("q").unwrap_or(""), &bounds)
+                    .map(|spans| json!({ "spans": spans }))
+            })
+        }
         "/api/logs" => with_store(store, |s| {
             s.query_logs_dsl(req.query_param("q").unwrap_or(""))
                 .map(|logs| json!({ "logs": logs }))
@@ -347,6 +517,7 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
                 .map(|buckets| json!({ "buckets": buckets }))
             })
         }
+        "/api/heatmap" => heatmap(store, req),
         "/api/stats" => with_store(store, |s| {
             s.counts().map(|(spans, logs, rum_events)| {
                 json!({
@@ -380,6 +551,72 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
             }
             None => not_found(),
         },
+    }
+}
+
+/// Default `GET /api/heatmap` window and resolution.
+const HEATMAP_DEFAULT_RANGE_MS: i64 = 15 * 60_000;
+const HEATMAP_DEFAULT_COLUMNS: u32 = 120;
+
+/// `GET /api/heatmap?q=&from=&to=&columns=`: `from`/`to` are UTC milliseconds (default: the last
+/// 15 minutes), `columns` the wanted resolution (default 120, at most 720).
+/// An optional, typed query parameter; an empty value counts as absent.
+fn param<T: std::str::FromStr>(req: &ApiRequest, name: &str) -> Result<Option<T>, String> {
+    match req.query_param(name).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("invalid {name} `{raw}`")),
+    }
+}
+
+/// `/api/spans` bounds: `from`/`to` (UTC ms, `[from, to)`), `minUs`/`maxUs` (duration in µs,
+/// `[minUs, maxUs)`), and `sort=slowest` (default: newest first).
+fn span_bounds(req: &ApiRequest) -> Result<SpanBounds, String> {
+    Ok(SpanBounds {
+        from_ms: param(req, "from")?,
+        to_ms: param(req, "to")?,
+        min_duration_us: param(req, "minUs")?,
+        max_duration_us: param(req, "maxUs")?,
+        order: match req.query_param("sort").unwrap_or("") {
+            "" | "newest" => SpanOrder::Newest,
+            "slowest" => SpanOrder::Slowest,
+            other => return Err(format!("invalid sort `{other}` (newest or slowest)")),
+        },
+    })
+}
+
+fn heatmap(store: &Mutex<PulseStore>, req: &ApiRequest) -> HttpResponse {
+    let window = (|| {
+        let to_ms = param::<i64>(req, "to")?.unwrap_or_else(now_ms);
+        let from_ms =
+            param::<i64>(req, "from")?.unwrap_or(to_ms.saturating_sub(HEATMAP_DEFAULT_RANGE_MS));
+        let columns = param::<u32>(req, "columns")?.unwrap_or(HEATMAP_DEFAULT_COLUMNS);
+        Ok::<_, String>(HeatmapWindow {
+            from_ms,
+            to_ms,
+            columns,
+        })
+    })();
+    let window = match window {
+        Ok(window) => window,
+        Err(error) => return json_reply(StatusCode::BAD_REQUEST, &json!({ "error": error })),
+    };
+    let query = match lumen_pulse_query::parse_query(req.query_param("q").unwrap_or("")) {
+        Ok(query) => query,
+        Err(err) => return storage_error(&StorageError::from(err)),
+    };
+    let Ok(guard) = store.lock() else {
+        return lock_poisoned();
+    };
+    match guard.latency_heatmap(&query, window) {
+        Ok(heatmap) => json_reply(StatusCode::OK, &heatmap),
+        Err(HeatmapError::Window(err)) => json_reply(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": err.to_string() }),
+        ),
+        Err(HeatmapError::Storage(err)) => storage_error(&err),
     }
 }
 
@@ -499,11 +736,12 @@ fn ingest_traces(state: &AppState, req: &ApiRequest) -> HttpResponse {
         None => unsupported_media_type(req),
         Some(Payload::NativeJson) => match serde_json::from_slice::<Vec<SpanRecord>>(&decoded) {
             Ok(spans) => native_ingest(
-                store,
-                |s| s.ingest_spans(&spans),
-                || {
-                    state.tail.publish_spans(&spans);
-                },
+                store_batch(store, &state.tail, |s| s.ingest_spans_with_rowids(&spans)).map(
+                    |(rowids, mut sequencer)| {
+                        sequencer.publish_spans(&spans, &rowids);
+                        rowids.len()
+                    },
+                ),
             ),
             Err(err) => native_bad_request(&err),
         },
@@ -513,12 +751,14 @@ fn ingest_traces(state: &AppState, req: &ApiRequest) -> HttpResponse {
                 Err(err) => return otlp_error(req, &err),
             };
             let batch = lumen_pulse_otlp::spans_from_request(request);
-            if let Err(message) = commit(store, |s| s.ingest_spans(&batch.spans)) {
-                return store_failure(req, &message);
+            match store_batch(store, &state.tail, |s| {
+                s.ingest_spans_with_rowids(&batch.spans)
+            }) {
+                // Live tails see a batch once it is committed, so they never show (or, on
+                // exporter retries, repeat) records the query API will not return.
+                Ok((rowids, mut sequencer)) => sequencer.publish_spans(&batch.spans, &rowids),
+                Err(message) => return store_failure(req, &message),
             }
-            // Live tails see a batch once it is committed, so they never show (or, on exporter
-            // retries, repeat) records the query API will not return.
-            state.tail.publish_spans(&batch.spans);
             bytes_reply(
                 StatusCode::OK,
                 encoding.content_type(),
@@ -546,11 +786,12 @@ fn ingest_logs(state: &AppState, req: &ApiRequest) -> HttpResponse {
         None => unsupported_media_type(req),
         Some(Payload::NativeJson) => match serde_json::from_slice::<Vec<LogRecord>>(&decoded) {
             Ok(logs) => native_ingest(
-                store,
-                |s| s.ingest_logs(&logs),
-                || {
-                    state.tail.publish_logs(&logs);
-                },
+                store_batch(store, &state.tail, |s| s.ingest_logs_with_rowids(&logs)).map(
+                    |(rowids, mut sequencer)| {
+                        sequencer.publish_logs(&logs, &rowids);
+                        rowids.len()
+                    },
+                ),
             ),
             Err(err) => native_bad_request(&err),
         },
@@ -560,10 +801,12 @@ fn ingest_logs(state: &AppState, req: &ApiRequest) -> HttpResponse {
                 Err(err) => return otlp_error(req, &err),
             };
             let batch = lumen_pulse_otlp::logs_from_request(request, req.received_at_ms);
-            if let Err(message) = commit(store, |s| s.ingest_logs(&batch.logs)) {
-                return store_failure(req, &message);
+            match store_batch(store, &state.tail, |s| {
+                s.ingest_logs_with_rowids(&batch.logs)
+            }) {
+                Ok((rowids, mut sequencer)) => sequencer.publish_logs(&batch.logs, &rowids),
+                Err(message) => return store_failure(req, &message),
             }
-            state.tail.publish_logs(&batch.logs);
             bytes_reply(
                 StatusCode::OK,
                 encoding.content_type(),
@@ -596,34 +839,37 @@ fn ingest_rum(store: &Mutex<PulseStore>, req: &ApiRequest) -> HttpResponse {
         }
     };
     match serde_json::from_slice::<Vec<RumBeacon>>(&decoded) {
-        Ok(events) => native_ingest(store, |s| s.ingest_rum(&events), || {}),
+        Ok(events) => native_ingest(
+            store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|mut guard| guard.ingest_rum(&events).map_err(|e| e.to_string())),
+        ),
         Err(err) => native_bad_request(&err),
     }
 }
 
-/// Runs one ingest transaction under the store lock, which is released before returning so
-/// live-tail fan-out never holds it.
-fn commit(
+/// Runs one ingest transaction under the store lock and returns its rowids with the live tail's
+/// publish order, taken before the store lock is released: the next batch can commit while
+/// this one is published, but not be published before it. Only committed batches publish.
+fn store_batch<'h>(
     store: &Mutex<PulseStore>,
-    f: impl FnOnce(&mut PulseStore) -> Result<usize, StorageError>,
-) -> Result<usize, String> {
+    hub: &'h TailHub,
+    f: impl FnOnce(&mut PulseStore) -> Result<Vec<i64>, StorageError>,
+) -> Result<(Vec<i64>, Sequencer<'h>), String> {
     let Ok(mut guard) = store.lock() else {
         return Err("store lock poisoned".to_owned());
     };
-    f(&mut guard).map_err(|err| err.to_string())
+    let rowids = f(&mut guard).map_err(|err| err.to_string())?;
+    let sequencer = hub.sequencer();
+    drop(guard);
+    Ok((rowids, sequencer))
 }
 
-/// Native JSON ingestion; `publish` runs only after the batch committed.
-fn native_ingest(
-    store: &Mutex<PulseStore>,
-    f: impl FnOnce(&mut PulseStore) -> Result<usize, StorageError>,
-    publish: impl FnOnce(),
-) -> HttpResponse {
-    match commit(store, f) {
-        Ok(ingested) => {
-            publish();
-            json_reply(StatusCode::ACCEPTED, &json!({ "ingested": ingested }))
-        }
+/// The reply to a native JSON ingest.
+fn native_ingest(outcome: Result<usize, String>) -> HttpResponse {
+    match outcome {
+        Ok(ingested) => json_reply(StatusCode::ACCEPTED, &json!({ "ingested": ingested })),
         Err(error) => json_reply(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": error }),
@@ -647,7 +893,7 @@ fn preflight() -> HttpResponse {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("content-type, content-encoding"),
+        HeaderValue::from_static("authorization, content-type, content-encoding"),
     );
     headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
     response

@@ -8,7 +8,7 @@
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `crates/lumen-pulse-query`   | Pure query DSL lexer/parser and parameterized SQL clause generator. Depends on neither SQLite nor HTTP                  |
 | `crates/lumen-pulse-otlp`    | OTLP/HTTP trace and log decoding (Protobuf via `prost` + OTLP/JSON, gzip/zstd/deflate) into storage records             |
-| `crates/lumen-pulse-storage` | `PulseStore` SQLite WAL + FTS5 engine, deflate attribute codec, percentile rollups, and TTL pruning                     |
+| `crates/lumen-pulse-storage` | `PulseStore` SQLite WAL + FTS5 engine, deflate attribute codec, percentile rollups, latency heatmap, and TTL pruning    |
 | `crates/lumen-pulse-cli`     | `lumen-pulse` HTTP server (ingestion, query API, `/api/tail` SSE live tail) and CLI (`serve`, `seed`, `query`, `bench`) |
 | `packages/web`               | `@lumen-pulse/web`: W3C `traceparent`, `RumCollector`, client filter parser, and `@lumen-ticks/core` rollup mapper      |
 | `apps/console`               | `@lumen-pulse/console`: Micro-APM web UI                                                                                |
@@ -21,8 +21,9 @@
 2. **Zero external runtime dependencies in `@lumen-pulse/web`.** Keep `packages/web` dependency-free so host web apps pay `<3 KB` gzipped for RUM + trace propagation.
 3. **No `unsafe` Rust and no `any` TypeScript.** Enforced in CI via `mise run check`.
 4. **Bounded ingestion.** `/v1/*` bodies are capped on the wire and again after gzip/deflate inflation (zip-bomb guard), and OTLP field tags in `lumen-pulse-otlp/src/proto.rs` stay checked against upstream-encoded fixtures (`tests/fixtures/*.binpb`).
-5. **Live tail mirrors stored search.** `ParsedQuery::matches_span` / `matches_log_fields` plus FTS5 phrases from `FtsTokenizer` must select exactly what `compile_span_sql` / `compile_log_sql` select; change both together and keep the differential tests in `crates/lumen-pulse-storage/src/tests.rs` passing. Records are published only after they commit, and tail queues stay bounded in frames and bytes (lagging subscribers skip, never block ingestion).
-6. **Schema changes bump `SCHEMA_VERSION`** in `lumen-pulse-storage` with an in-place migration from every older version and a test that opens a database in the old layout.
+5. **Live tail mirrors stored search.** `ParsedQuery::matches_span` / `matches_log_fields` plus FTS5 phrases from `FtsTokenizer` must select exactly what `compile_span_sql` / `compile_log_sql` select; change both together and keep the differential tests in `crates/lumen-pulse-storage/src/tests.rs` passing. Records are published only after they commit, in commit order (take `TailHub::sequencer` before releasing the store lock) so `Last-Event-ID` rowid cursors never skip a record; resume replays go through the same `compile_*_sql` clauses; and tail queues stay bounded in frames and bytes (lagging subscribers skip, never block ingestion).
+6. **Tokens before bodies.** `--ingest-token` / `--read-token` are checked in `server::handle` before a request body is read, compared in constant time, and never logged; `/healthz`, CORS preflights, and `/v1/rum` stay open.
+7. **Schema changes bump `SCHEMA_VERSION`** in `lumen-pulse-storage` with an in-place migration from every older version and a test that opens a database in the old layout.
 
 ## Commands
 

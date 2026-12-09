@@ -81,10 +81,20 @@ export interface SpanBounds {
   readonly maxUs: number;
 }
 
+export interface SourceMapMeta {
+  readonly id: number;
+  readonly release: string;
+  readonly urlPath: string;
+  readonly debugId: string | null;
+  readonly uploadedAtMs: number;
+  readonly rawBytes: number;
+}
+
 export interface StoreStats {
   readonly spans: number;
   readonly logs: number;
   readonly rumEvents: number;
+  readonly sourcemaps: number;
   /** Open `/api/tail` streams. */
   readonly tailSubscribers: number;
 }
@@ -249,4 +259,35 @@ export function fetchRollups(
 
 export function fetchStats(signal: AbortSignal): Promise<StoreStats> {
   return getJson<StoreStats>('/api/stats', signal);
+}
+
+export function fetchSourceMaps(signal: AbortSignal): Promise<readonly SourceMapMeta[]> {
+  return getJson<{ sourcemaps: SourceMapMeta[] }>('/api/sourcemaps', signal).then(
+    (r) => r.sourcemaps,
+  );
+}
+
+export function uploadSourceMap(
+  release: string,
+  urlPath: string,
+  mapText: string,
+  signal: AbortSignal,
+): Promise<SourceMapMeta> {
+  const params = new URLSearchParams({ urlPath });
+  if (release.trim()) {
+    params.set('release', release.trim());
+  }
+  return requestJson<SourceMapMeta>(`/api/sourcemaps?${params}`, {
+    method: 'POST',
+    signal,
+    headers: { 'content-type': 'application/json' },
+    body: mapText,
+  });
+}
+
+export function deleteSourceMap(id: number, signal: AbortSignal): Promise<void> {
+  return requestJson<{ deleted: boolean }>(`/api/sourcemaps/${id}`, {
+    method: 'DELETE',
+    signal,
+  }).then(() => undefined);
 }

@@ -402,6 +402,7 @@ dependencies = [
  "hyper-util",
  "lumen-pulse-otlp",
  "lumen-pulse-query",
+ "lumen-pulse-sourcemap",
  "lumen-pulse-storage",
  "percent-encoding",
  "prost",
@@ -430,6 +431,15 @@ name = "lumen-pulse-query"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "lumen-pulse-sourcemap"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

@@ -9,6 +9,7 @@
     "typecheck": "tsrs --noEmit"
   },
   "devDependencies": {
+    "@lumen-pulse/web": "workspace:*",
     "@opentelemetry/api": "catalog:",
     "@opentelemetry/api-logs": "catalog:",
     "@opentelemetry/context-async-hooks": "catalog:",
@@ -24,6 +25,7 @@
     "@opentelemetry/sdk-trace": "catalog:",
     "@types/node": "catalog:",
     "tsrs": "catalog:",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "vite": "catalog:"
   }
 }

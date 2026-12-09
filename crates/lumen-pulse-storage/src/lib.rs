@@ -1154,26 +1154,26 @@ impl AttrCompressor {
     fn compress_json(&mut self, value: &Value) -> Result<Vec<u8>, StorageError> {
         self.json.clear();
         serde_json::to_writer(&mut self.json, value)?;
-        let raw = std::mem::take(&mut self.json);
-        let out = self.compress_bytes(&raw);
-        self.json = raw;
-        out
+        compress_with(&mut self.state, &self.json)
     }
 
     fn compress_bytes(&mut self, input: &[u8]) -> Result<Vec<u8>, StorageError> {
-        self.state.reset();
-        // Deflate output never exceeds input by more than a few bytes per 16 KiB block.
-        let mut out = Vec::with_capacity(input.len() + input.len() / 1000 + 64);
-        loop {
-            let consumed = usize::try_from(self.state.total_in()).unwrap_or(usize::MAX);
-            let status = self
-                .state
-                .compress_vec(&input[consumed..], &mut out, FlushCompress::Finish)
-                .map_err(std::io::Error::other)?;
-            match status {
-                Status::StreamEnd => return Ok(out),
-                Status::Ok | Status::BufError => out.reserve(out.capacity().max(64)),
-            }
+        compress_with(&mut self.state, input)
+    }
+}
+
+fn compress_with(state: &mut Compress, input: &[u8]) -> Result<Vec<u8>, StorageError> {
+    state.reset();
+    // Deflate output never exceeds input by more than a few bytes per 16 KiB block.
+    let mut out = Vec::with_capacity(input.len() + input.len() / 1000 + 64);
+    loop {
+        let consumed = usize::try_from(state.total_in()).unwrap_or(usize::MAX);
+        let status = state
+            .compress_vec(&input[consumed..], &mut out, FlushCompress::Finish)
+            .map_err(std::io::Error::other)?;
+        match status {
+            Status::StreamEnd => return Ok(out),
+            Status::Ok | Status::BufError => out.reserve(out.capacity().max(64)),
         }
     }
 }

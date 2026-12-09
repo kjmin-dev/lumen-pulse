@@ -237,6 +237,10 @@ fn prune_removes_old_spans_logs_fts_entries_and_rum() {
                 metric: "LCP".to_owned(),
                 value: 1.0,
                 error_message: None,
+                error_stack: None,
+                trace_id: None,
+                release: None,
+                service: None,
             },
             RumBeacon {
                 timestamp_ms: 5_000,
@@ -244,6 +248,10 @@ fn prune_removes_old_spans_logs_fts_entries_and_rum() {
                 metric: "LCP".to_owned(),
                 value: 2.0,
                 error_message: None,
+                error_stack: None,
+                trace_id: None,
+                release: None,
+                service: None,
             },
         ])
         .expect("rum");
@@ -532,7 +540,7 @@ fn migrates_v2_databases_to_covering_heatmap_indexes() {
     assert!(span_indexes(&path).contains(&"idx_spans_time".to_owned()));
 
     let store = PulseStore::open(&path).expect("migrate");
-    assert_eq!(store.schema_version().expect("version"), 3);
+    assert_eq!(store.schema_version().expect("version"), SCHEMA_VERSION);
     assert_eq!(
         span_indexes(&path),
         [
@@ -1024,4 +1032,106 @@ fn replays_matching_records_after_a_cursor() {
         store.logs_after(&phrase, 3, 3, 10).expect("replay").records,
         []
     );
+}
+
+#[test]
+fn migrates_v3_databases_to_v4_with_sourcemaps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("v3.db");
+    {
+        let mut store = PulseStore::open(&path).expect("open");
+        store
+            .ingest_spans(&[span("t1", "s1", None, 5)])
+            .expect("ingest span");
+        store
+            .ingest_logs(&[log(6, Some("t1"), "existing v3 log")])
+            .expect("ingest log");
+    }
+    {
+        let conn = Connection::open(&path).expect("db");
+        conn.execute_batch("DROP TABLE sourcemaps; PRAGMA user_version = 3;")
+            .expect("downgrade to v3");
+    }
+
+    let mut store = PulseStore::open(&path).expect("migrate v3 -> v4");
+    assert_eq!(store.schema_version().expect("version"), SCHEMA_VERSION);
+    assert_eq!(store.counts().expect("counts"), (1, 1, 0));
+    assert_eq!(store.sourcemap_count().expect("sm count"), 0);
+
+    let map_v1 = br#"{"version":3,"sources":["a.ts"],"mappings":"AAAA"}"#;
+    let map_v2 = br#"{"version":3,"sources":["b.ts"],"mappings":"AAAA"}"#;
+    let m1 = store
+        .upsert_sourcemap(
+            "1.0.0",
+            "/assets/app-1.js",
+            "app-1.js",
+            Some("dbg-1"),
+            1_000,
+            map_v1,
+        )
+        .expect("upsert 1");
+    let m2 = store
+        .upsert_sourcemap(
+            "2.0.0",
+            "/assets/app-1.js",
+            "app-1.js",
+            Some("dbg-2"),
+            2_000,
+            map_v2,
+        )
+        .expect("upsert 2");
+    assert_eq!(store.sourcemap_count().expect("count"), 2);
+    assert_eq!(store.list_sourcemaps(None).expect("list all").len(), 2);
+    assert_eq!(
+        store.list_sourcemaps(Some("1.0.0")).expect("list r1").len(),
+        1
+    );
+
+    // 1. debug_id wins even if release/path differs.
+    let (found, bytes) = store
+        .find_sourcemap(Some("2.0.0"), "/other.js", "other.js", Some("dbg-1"))
+        .expect("find by debug_id")
+        .expect("some");
+    assert_eq!(found.id, m1.id);
+    assert_eq!(bytes, map_v1);
+
+    // 2. Exact (release, url_path).
+    let (found, bytes) = store
+        .find_sourcemap(Some("1.0.0"), "/assets/app-1.js", "app-1.js", None)
+        .expect("find exact")
+        .expect("some");
+    assert_eq!(found.id, m1.id);
+    assert_eq!(bytes, map_v1);
+
+    // 3. Unambiguous basename fallback inside a release (e.g. deployed under /subpath).
+    let (found, bytes) = store
+        .find_sourcemap(Some("2.0.0"), "/subpath/assets/app-1.js", "app-1.js", None)
+        .expect("find basename")
+        .expect("some");
+    assert_eq!(found.id, m2.id);
+    assert_eq!(bytes, map_v2);
+
+    // 4. Ambiguous global basename (2 releases share app-1.js, no release given) returns None.
+    assert!(
+        store
+            .find_sourcemap(None, "/subpath/assets/app-1.js", "app-1.js", None)
+            .expect("ambiguous")
+            .is_none()
+    );
+
+    // Upsert replaces in place without duplicating.
+    let m1_updated = store
+        .upsert_sourcemap("1.0.0", "/assets/app-1.js", "app-1.js", None, 3_000, map_v2)
+        .expect("replace");
+    assert_eq!(m1_updated.id, m1.id);
+    assert_eq!(store.sourcemap_count().expect("count"), 2);
+
+    // Retention pruning does NOT remove source maps.
+    store.prune_older_than(i64::MAX).expect("prune");
+    assert_eq!(store.sourcemap_count().expect("preserved"), 2);
+
+    // Delete works and returns false on second attempt.
+    assert!(store.delete_sourcemap(m1.id).expect("delete"));
+    assert!(!store.delete_sourcemap(m1.id).expect("delete again"));
+    assert_eq!(store.sourcemap_count().expect("count after del"), 1);
 }

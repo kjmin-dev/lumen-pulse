@@ -21,7 +21,7 @@ pub const ROLLUP_BUCKET_MS: i64 = 10_000;
 /// `PRAGMA user_version` of the current schema. Version 0 is either a fresh database or the
 /// pre-versioning layout (spans keyed by `span_id` alone, whole-millisecond durations), which
 /// [`PulseStore::open`] migrates in place.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 /// Service name reported by [`PulseStore::compute_combined_rollups`] buckets.
 pub const ALL_SERVICES: &str = "*";
 
@@ -145,6 +145,26 @@ pub struct RumBeacon {
     pub value: f64,
     #[serde(default, alias = "error_message")]
     pub error_message: Option<String>,
+    #[serde(default, alias = "error_stack")]
+    pub error_stack: Option<String>,
+    #[serde(default, alias = "trace_id")]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub release: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+}
+
+/// Metadata for a stored ECMA-426 Source Map v3 artifact (`sourcemaps` table, schema v4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceMapMeta {
+    pub id: i64,
+    pub release: String,
+    pub url_path: String,
+    pub debug_id: Option<String>,
+    pub uploaded_at_ms: i64,
+    pub raw_bytes: u64,
 }
 
 /// All spans of one trace plus the logs correlated to it by `trace_id`.
@@ -314,7 +334,23 @@ impl PulseStore {
                  value REAL NOT NULL,
                  error_message TEXT
              );
-             CREATE INDEX IF NOT EXISTS idx_rum_time ON rum_events(timestamp_ms);",
+             CREATE INDEX IF NOT EXISTS idx_rum_time ON rum_events(timestamp_ms);
+
+             CREATE TABLE IF NOT EXISTS sourcemaps (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 release TEXT NOT NULL,
+                 url_path TEXT NOT NULL,
+                 basename TEXT NOT NULL,
+                 debug_id TEXT,
+                 uploaded_at_ms INTEGER NOT NULL,
+                 raw_bytes INTEGER NOT NULL,
+                 map_deflate BLOB NOT NULL,
+                 UNIQUE(release, url_path)
+             );
+             CREATE INDEX IF NOT EXISTS idx_sourcemaps_release_path ON sourcemaps(release, url_path);
+             CREATE INDEX IF NOT EXISTS idx_sourcemaps_path ON sourcemaps(url_path, uploaded_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_sourcemaps_basename ON sourcemaps(basename, release);
+             CREATE INDEX IF NOT EXISTS idx_sourcemaps_debug_id ON sourcemaps(debug_id) WHERE debug_id IS NOT NULL;",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -778,6 +814,182 @@ impl PulseStore {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
     }
+
+    /// Number of uploaded source maps.
+    pub fn sourcemap_count(&self) -> Result<i64, StorageError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sourcemaps", [], |r| r.get(0))?)
+    }
+
+    /// Inserts or replaces a zlib-compressed Source Map v3 artifact keyed by `(release, url_path)`.
+    pub fn upsert_sourcemap(
+        &mut self,
+        release: &str,
+        url_path: &str,
+        basename: &str,
+        debug_id: Option<&str>,
+        uploaded_at_ms: i64,
+        raw_json: &[u8],
+    ) -> Result<SourceMapMeta, StorageError> {
+        let compressed = self.deflate.compress_bytes(raw_json)?;
+        let raw_bytes = i64::try_from(raw_json.len()).unwrap_or(i64::MAX);
+        let clean_debug_id = debug_id.map(str::trim).filter(|s| !s.is_empty());
+        let id: i64 = self.conn.query_row(
+            "INSERT INTO sourcemaps (release, url_path, basename, debug_id, uploaded_at_ms, raw_bytes, map_deflate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(release, url_path) DO UPDATE SET
+                 basename = excluded.basename,
+                 debug_id = excluded.debug_id,
+                 uploaded_at_ms = excluded.uploaded_at_ms,
+                 raw_bytes = excluded.raw_bytes,
+                 map_deflate = excluded.map_deflate
+             RETURNING id",
+            params![
+                release,
+                url_path,
+                basename,
+                clean_debug_id,
+                uploaded_at_ms,
+                raw_bytes,
+                compressed
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(SourceMapMeta {
+            id,
+            release: release.to_owned(),
+            url_path: url_path.to_owned(),
+            debug_id: clean_debug_id.map(str::to_owned),
+            uploaded_at_ms,
+            raw_bytes: raw_json.len() as u64,
+        })
+    }
+
+    /// Lists uploaded source map metadata, newest first (optionally filtered by `release`).
+    pub fn list_sourcemaps(
+        &self,
+        release: Option<&str>,
+    ) -> Result<Vec<SourceMapMeta>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, release, url_path, debug_id, uploaded_at_ms, raw_bytes
+             FROM sourcemaps
+             WHERE (?1 IS NULL OR release = ?1)
+             ORDER BY uploaded_at_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![release], read_sourcemap_meta)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Deletes one uploaded source map by id; returns `true` if a row was removed.
+    pub fn delete_sourcemap(&mut self, id: i64) -> Result<bool, StorageError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM sourcemaps WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    /// Resolves the best matching source map for a runtime frame, returning its metadata and
+    /// decompressed JSON bytes:
+    /// 1. Exact `debug_id` match (unambiguous across releases and CDNs).
+    /// 2. Exact `(release, url_path)` match when `release` is present.
+    /// 3. Exact `url_path` match (preferring release-less `""`, then newest upload).
+    /// 4. Unambiguous `basename` fallback (matches only when a single artifact shares that basename
+    ///    in the release, or globally when `release` is omitted).
+    pub fn find_sourcemap(
+        &self,
+        release: Option<&str>,
+        url_path: &str,
+        basename: &str,
+        debug_id: Option<&str>,
+    ) -> Result<Option<(SourceMapMeta, Vec<u8>)>, StorageError> {
+        let release = release.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(did) = debug_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = self.query_one_sourcemap(
+                "SELECT id, release, url_path, debug_id, uploaded_at_ms, raw_bytes, map_deflate
+                 FROM sourcemaps
+                 WHERE debug_id = ?1
+                 ORDER BY uploaded_at_ms DESC, id DESC
+                 LIMIT 1",
+                params![did],
+            )?
+        {
+            return Ok(Some(found));
+        }
+        if let Some(rel) = release
+            && let Some(found) = self.query_one_sourcemap(
+                "SELECT id, release, url_path, debug_id, uploaded_at_ms, raw_bytes, map_deflate
+                 FROM sourcemaps
+                 WHERE release = ?1 AND url_path = ?2
+                 LIMIT 1",
+                params![rel, url_path],
+            )?
+        {
+            return Ok(Some(found));
+        }
+        if let Some(found) = self.query_one_sourcemap(
+            "SELECT id, release, url_path, debug_id, uploaded_at_ms, raw_bytes, map_deflate
+             FROM sourcemaps
+             WHERE url_path = ?1
+             ORDER BY (release = '') DESC, uploaded_at_ms DESC, id DESC
+             LIMIT 1",
+            params![url_path],
+        )? {
+            return Ok(Some(found));
+        }
+        if !basename.is_empty() {
+            let mut candidates = if let Some(rel) = release {
+                self.query_sourcemaps_limit2(
+                    "SELECT id, release, url_path, debug_id, uploaded_at_ms, raw_bytes, map_deflate
+                     FROM sourcemaps
+                     WHERE release = ?1 AND basename = ?2
+                     ORDER BY uploaded_at_ms DESC, id DESC
+                     LIMIT 2",
+                    params![rel, basename],
+                )?
+            } else {
+                self.query_sourcemaps_limit2(
+                    "SELECT id, release, url_path, debug_id, uploaded_at_ms, raw_bytes, map_deflate
+                     FROM sourcemaps
+                     WHERE basename = ?1
+                     ORDER BY uploaded_at_ms DESC, id DESC
+                     LIMIT 2",
+                    params![basename],
+                )?
+            };
+            if candidates.len() == 1 {
+                return Ok(candidates.pop());
+            }
+        }
+        Ok(None)
+    }
+
+    fn query_one_sourcemap(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<(SourceMapMeta, Vec<u8>)>, StorageError> {
+        let mut rows = self.query_sourcemaps_limit2(sql, params)?;
+        Ok(rows.drain(..).next())
+    }
+
+    fn query_sourcemaps_limit2(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<(SourceMapMeta, Vec<u8>)>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt
+            .query_map(params, |r| {
+                let meta = read_sourcemap_meta(r)?;
+                let blob: Vec<u8> = r.get(6)?;
+                Ok((meta, blob))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(meta, blob)| Ok((meta, decompress_bytes(&blob)?)))
+            .collect()
+    }
 }
 
 struct SpanRow {
@@ -942,14 +1154,21 @@ impl AttrCompressor {
     fn compress_json(&mut self, value: &Value) -> Result<Vec<u8>, StorageError> {
         self.json.clear();
         serde_json::to_writer(&mut self.json, value)?;
+        let raw = std::mem::take(&mut self.json);
+        let out = self.compress_bytes(&raw);
+        self.json = raw;
+        out
+    }
+
+    fn compress_bytes(&mut self, input: &[u8]) -> Result<Vec<u8>, StorageError> {
         self.state.reset();
         // Deflate output never exceeds input by more than a few bytes per 16 KiB block.
-        let mut out = Vec::with_capacity(self.json.len() + self.json.len() / 1000 + 64);
+        let mut out = Vec::with_capacity(input.len() + input.len() / 1000 + 64);
         loop {
             let consumed = usize::try_from(self.state.total_in()).unwrap_or(usize::MAX);
             let status = self
                 .state
-                .compress_vec(&self.json[consumed..], &mut out, FlushCompress::Finish)
+                .compress_vec(&input[consumed..], &mut out, FlushCompress::Finish)
                 .map_err(std::io::Error::other)?;
             match status {
                 Status::StreamEnd => return Ok(out),
@@ -959,10 +1178,27 @@ impl AttrCompressor {
     }
 }
 
-fn decompress_json(blob: &[u8]) -> Result<Value, StorageError> {
+fn read_sourcemap_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SourceMapMeta> {
+    let raw_bytes: i64 = r.get(5)?;
+    Ok(SourceMapMeta {
+        id: r.get(0)?,
+        release: r.get(1)?,
+        url_path: r.get(2)?,
+        debug_id: r.get(3)?,
+        uploaded_at_ms: r.get(4)?,
+        raw_bytes: u64::try_from(raw_bytes).unwrap_or(0),
+    })
+}
+
+fn decompress_bytes(blob: &[u8]) -> Result<Vec<u8>, StorageError> {
     let mut decoder = ZlibDecoder::new(blob);
     let mut raw = Vec::new();
     decoder.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
+fn decompress_json(blob: &[u8]) -> Result<Value, StorageError> {
+    let raw = decompress_bytes(blob)?;
     Ok(serde_json::from_slice(&raw)?)
 }
 

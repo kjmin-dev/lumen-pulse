@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { JsonValue, TraceDetail } from './api.js';
+import { ExceptionStack } from './ExceptionStack.js';
 import { cachedTrace, loadTrace } from './traceCache.js';
 import {
   buildWaterfall,
@@ -148,13 +149,16 @@ export function TraceWaterfall({
             Correlated logs
           </h3>
           {keyed(trace.data.logs, logKey).map(([key, log]) => (
-            <p key={key} className="font-mono text-xs text-zinc-300">
-              <span className="text-zinc-500">
-                {formatOffset(log.timestampMs - waterfall.startMs)}
-              </span>{' '}
-              <span className={severityClass(log.severity)}>{log.severity}</span>{' '}
-              <span className="text-zinc-500">{log.service}</span> {log.body}
-            </p>
+            <div key={key} className="font-mono text-xs text-zinc-300">
+              <p>
+                <span className="text-zinc-500">
+                  {formatOffset(log.timestampMs - waterfall.startMs)}
+                </span>{' '}
+                <span className={severityClass(log.severity)}>{log.severity}</span>{' '}
+                <span className="text-zinc-500">{log.service}</span> {log.body}
+              </p>
+              <ExceptionStack attributes={log.attributes} />
+            </div>
           ))}
         </div>
       )}

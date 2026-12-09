@@ -1,8 +1,10 @@
 import { parseFilterDsl } from '@lumen-pulse/web';
 import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
 import { fetchLogs, fetchRollups, fetchSpans, fetchStats } from './api.js';
+import { ExceptionStack } from './ExceptionStack.js';
 import { HeatmapPanel, type OpenTrace } from './HeatmapPanel.js';
 import { LiveTail } from './LiveTail.js';
+import { SourceMapsPanel } from './SourceMapsPanel.js';
 import { TraceWaterfall } from './TraceWaterfall.js';
 import { useDebounced, useResource, useTicker } from './useResource.js';
 import { formatDuration, keyed, logKey, severityClass } from './waterfall.js';
@@ -79,7 +81,7 @@ export function App() {
           </h1>
           <span className="font-mono text-xs text-zinc-400">
             {stats.data
-              ? `${stats.data.spans.toLocaleString()} spans · ${stats.data.logs.toLocaleString()} logs · ${stats.data.rumEvents.toLocaleString()} RUM beacons`
+              ? `${stats.data.spans.toLocaleString()} spans · ${stats.data.logs.toLocaleString()} logs · ${stats.data.rumEvents.toLocaleString()} RUM beacons${stats.data.sourcemaps > 0 ? ` · ${stats.data.sourcemaps.toLocaleString()} maps` : ''}`
               : (stats.error ?? 'connecting…')}
           </span>
         </div>
@@ -235,10 +237,13 @@ export function App() {
                 )}
               </div>
               <p className="mt-1 break-words text-zinc-200">{log.body}</p>
+              <ExceptionStack attributes={log.attributes} />
             </div>
           ))}
         </section>
       </div>
+
+      <SourceMapsPanel tick={tick} />
     </div>
   );
 }

@@ -46,7 +46,10 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 
-use crate::auth::{Access, Auth, cleared_session_cookie};
+use crate::auth::{Access, Auth, SentryEndpoint, cleared_session_cookie, parse_sentry_route};
+use crate::symbolicate::{
+    SourceMapCache, exception_log_from_rum, exception_log_from_sentry, resolve_and_symbolicate,
+};
 use crate::tail::{
     Cursor, REPLAY_LIMIT, Sequencer, SseBody, SubscribeError, TailHub, TailKind, replay_frames,
     replay_from,
@@ -59,11 +62,13 @@ pub const MAX_DECODED_BYTES: usize = 64 << 20;
 
 pub type SharedStore = Arc<Mutex<PulseStore>>;
 
-/// Everything a request handler needs: the store, the live-tail fan-out, and access control.
+/// Everything a request handler needs: the store, live-tail fan-out, access control, and
+/// parsed source-map cache.
 pub struct AppState {
     pub store: SharedStore,
     pub tail: TailHub,
     pub auth: Auth,
+    pub sourcemaps: SourceMapCache,
 }
 
 impl AppState {
@@ -84,6 +89,7 @@ impl AppState {
             store,
             tail: TailHub::starting_at(start),
             auth,
+            sourcemaps: SourceMapCache::new(),
         }
     }
 }
@@ -191,7 +197,9 @@ async fn handle(
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
     // Before the body is read: unauthenticated uploads are not buffered.
-    let access = state.auth.check(&parts.method, &path, &parts.headers);
+    let access = state
+        .auth
+        .check(&parts.method, &path, parts.uri.query(), &parts.headers);
     if access != Access::Allowed {
         return Ok(unauthorized(access).map(Either::Left));
     }
@@ -222,7 +230,7 @@ async fn handle(
                 )
             };
             let mut response = json_reply(status, &json!({ "error": message }));
-            if path.starts_with("/v1/") {
+            if path.starts_with("/v1/") || parse_sentry_route(&path).is_some() {
                 add_cors(response.headers_mut());
             }
             return Ok(response.map(Either::Left));
@@ -231,10 +239,23 @@ async fn handle(
     if path == "/api/session" {
         return Ok(session(&state.auth, &parts.method, &parts.headers, &body).map(Either::Left));
     }
+    let mut query = Vec::new();
+    if path == "/api/sourcemaps" {
+        for (header, param_name) in [
+            ("x-lumen-release", "release"),
+            ("x-lumen-url-path", "urlPath"),
+            ("x-lumen-debug-id", "debugId"),
+        ] {
+            if let Some(val) = header_string(&parts.headers, &HeaderName::from_static(header)) {
+                query.push((param_name.to_owned(), val));
+            }
+        }
+    }
+    query.extend(parse_query_string(parts.uri.query().unwrap_or("")));
     let request = ApiRequest {
         method: parts.method,
         path,
-        query: parse_query_string(parts.uri.query().unwrap_or("")),
+        query,
         content_type: header_string(&parts.headers, &CONTENT_TYPE),
         content_encoding: header_string(&parts.headers, &CONTENT_ENCODING),
         body,
@@ -333,16 +354,17 @@ pub async fn tail(
 
 /// `401` for a request without the token its route needs.
 fn unauthorized(access: Access) -> HttpResponse {
-    let (realm, message) = match access {
-        Access::IngestDenied => ("ingest", "missing or invalid ingest token"),
-        _ => ("read", "sign in with the read token"),
+    let (scheme, realm, message) = match access {
+        Access::IngestDenied => ("Bearer", "ingest", "missing or invalid ingest token"),
+        Access::SentryDenied => ("Sentry", "sentry", "missing or invalid sentry key"),
+        _ => ("Bearer", "read", "sign in with the read token"),
     };
     let mut response = json_reply(StatusCode::UNAUTHORIZED, &json!({ "error": message }));
     let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&format!("Bearer realm=\"lumen-pulse {realm}\"")) {
+    if let Ok(value) = HeaderValue::from_str(&format!("{scheme} realm=\"lumen-pulse {realm}\"")) {
         headers.insert(WWW_AUTHENTICATE, value);
     }
-    if access == Access::IngestDenied {
+    if matches!(access, Access::IngestDenied | Access::SentryDenied) {
         add_cors(headers);
     }
     response
@@ -458,12 +480,44 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
             (_, &Method::OPTIONS) => preflight(),
             ("traces", &Method::POST) => ingest_traces(state, req),
             ("logs", &Method::POST) => ingest_logs(state, req),
-            ("rum", &Method::POST) => ingest_rum(store, req),
+            ("rum", &Method::POST) => ingest_rum(state, req),
             ("traces" | "logs" | "rum", _) => method_not_allowed("POST, OPTIONS"),
             _ => not_found(),
         };
         add_cors(response.headers_mut());
         return response;
+    }
+
+    if let Some((project, endpoint)) = parse_sentry_route(path) {
+        let mut response = match req.method {
+            Method::OPTIONS => preflight(),
+            Method::POST => ingest_sentry(state, req, project, endpoint),
+            _ => method_not_allowed("POST, OPTIONS"),
+        };
+        add_cors(response.headers_mut());
+        return response;
+    }
+
+    if path == "/api/sourcemaps" {
+        return match req.method {
+            Method::GET | Method::HEAD => list_sourcemaps(store, req),
+            Method::POST => upload_sourcemap(store, req),
+            _ => method_not_allowed("GET, HEAD, POST"),
+        };
+    }
+
+    if let Some(raw_id) = path.strip_prefix("/api/sourcemaps/") {
+        return match req.method {
+            Method::DELETE => delete_sourcemap(store, raw_id),
+            _ => method_not_allowed("DELETE"),
+        };
+    }
+
+    if path == "/api/symbolicate" {
+        return match req.method {
+            Method::POST => symbolicate_request(state, req),
+            _ => method_not_allowed("POST"),
+        };
     }
 
     if req.method != Method::GET && req.method != Method::HEAD {
@@ -519,14 +573,15 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
         }
         "/api/heatmap" => heatmap(store, req),
         "/api/stats" => with_store(store, |s| {
-            s.counts().map(|(spans, logs, rum_events)| {
-                json!({
-                    "spans": spans,
-                    "logs": logs,
-                    "rumEvents": rum_events,
-                    "tailSubscribers": state.tail.subscriber_count(),
-                })
-            })
+            let (spans, logs, rum_events) = s.counts()?;
+            let sourcemaps = s.sourcemap_count()?;
+            Ok(json!({
+                "spans": spans,
+                "logs": logs,
+                "rumEvents": rum_events,
+                "sourcemaps": sourcemaps,
+                "tailSubscribers": state.tail.subscriber_count(),
+            }))
         }),
         p => match p.strip_prefix("/api/traces/") {
             Some(raw_id) => {
@@ -822,31 +877,313 @@ fn ingest_logs(state: &AppState, req: &ApiRequest) -> HttpResponse {
 
 /// RUM beacons arrive as a JSON array. `navigator.sendBeacon` cannot set `application/json`
 /// without a CORS preflight, so any content type is accepted as long as the body is JSON.
-fn ingest_rum(store: &Mutex<PulseStore>, req: &ApiRequest) -> HttpResponse {
+///
+/// Beacons with `metric == "JS_ERROR"` (or an `errorStack`) are also symbolicated locally against
+/// stored source maps, written to `logs` (+ `logs_fts`), and published to `/api/tail`.
+fn ingest_rum(state: &AppState, req: &ApiRequest) -> HttpResponse {
+    let store: &Mutex<PulseStore> = &state.store;
     let decoded = match lumen_pulse_otlp::decompress(
         &req.body,
         req.content_encoding.as_deref(),
         MAX_DECODED_BYTES,
     ) {
         Ok(decoded) => decoded,
-        Err(err) => {
-            let status = match err {
-                OtlpError::UnsupportedContentEncoding(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                OtlpError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            return json_reply(status, &json!({ "error": err.to_string() }));
+        Err(err) => return decompress_json_error(&err),
+    };
+    let events = match serde_json::from_slice::<Vec<RumBeacon>>(&decoded) {
+        Ok(events) => events,
+        Err(err) => return native_bad_request(&err),
+    };
+
+    let exception_logs: Vec<LogRecord> = events
+        .iter()
+        .filter(|ev| ev.metric.eq_ignore_ascii_case("JS_ERROR") || ev.error_stack.is_some())
+        .map(|ev| {
+            let raw_frames = ev
+                .error_stack
+                .as_deref()
+                .map_or_default(lumen_pulse_sourcemap::parse_js_stack);
+            let frames = resolve_and_symbolicate(
+                store,
+                &state.sourcemaps,
+                ev.release.as_deref(),
+                &raw_frames,
+            );
+            exception_log_from_rum(ev, &frames)
+        })
+        .collect();
+
+    let outcome = (|| -> Result<usize, String> {
+        let mut guard = store.lock().map_err(|_| "store lock poisoned".to_owned())?;
+        let ingested = guard.ingest_rum(&events).map_err(|e| e.to_string())?;
+        if exception_logs.is_empty() {
+            return Ok(ingested);
+        }
+        let rowids = guard
+            .ingest_logs_with_rowids(&exception_logs)
+            .map_err(|e| e.to_string())?;
+        let mut sequencer = state.tail.sequencer();
+        drop(guard);
+        sequencer.publish_logs(&exception_logs, &rowids);
+        Ok(ingested)
+    })();
+    native_ingest(outcome)
+}
+
+/// Sentry-compatible DSN bridge: `POST /api/{project}/envelope/` and `/api/{project}/store/`.
+fn ingest_sentry(
+    state: &AppState,
+    req: &ApiRequest,
+    project: &str,
+    endpoint: SentryEndpoint,
+) -> HttpResponse {
+    let decoded = match lumen_pulse_otlp::decompress(
+        &req.body,
+        req.content_encoding.as_deref(),
+        MAX_DECODED_BYTES,
+    ) {
+        Ok(decoded) => decoded,
+        Err(err) => return decompress_json_error(&err),
+    };
+    let (event_id, events) = match endpoint {
+        SentryEndpoint::Envelope => {
+            match lumen_pulse_sourcemap::decode_envelope(&decoded, project, req.received_at_ms) {
+                Ok(env) => {
+                    let id = env
+                        .event_id
+                        .or_else(|| env.events.first().map(|e| e.event_id.clone()))
+                        .unwrap_or_default();
+                    (id, env.events)
+                }
+                Err(err) => {
+                    return json_reply(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": err.to_string() }),
+                    );
+                }
+            }
+        }
+        SentryEndpoint::Store => {
+            match lumen_pulse_sourcemap::decode_store_event(&decoded, project, req.received_at_ms) {
+                Ok(ev) => (ev.event_id.clone(), vec![ev]),
+                Err(err) => {
+                    return json_reply(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": err.to_string() }),
+                    );
+                }
+            }
         }
     };
-    match serde_json::from_slice::<Vec<RumBeacon>>(&decoded) {
-        Ok(events) => native_ingest(
-            store
-                .lock()
-                .map_err(|_| "store lock poisoned".to_owned())
-                .and_then(|mut guard| guard.ingest_rum(&events).map_err(|e| e.to_string())),
-        ),
-        Err(err) => native_bad_request(&err),
+
+    if events.is_empty() {
+        return json_reply(StatusCode::OK, &json!({ "id": event_id }));
     }
+
+    let logs: Vec<LogRecord> = events
+        .iter()
+        .map(|ev| {
+            let frames = resolve_and_symbolicate(
+                &state.store,
+                &state.sourcemaps,
+                ev.release.as_deref(),
+                &ev.frames,
+            );
+            exception_log_from_sentry(ev, &frames)
+        })
+        .collect();
+
+    match store_batch(&state.store, &state.tail, |s| {
+        s.ingest_logs_with_rowids(&logs)
+    }) {
+        Ok((rowids, mut sequencer)) => {
+            sequencer.publish_logs(&logs, &rowids);
+            json_reply(StatusCode::OK, &json!({ "id": event_id }))
+        }
+        Err(error) => json_reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": error }),
+        ),
+    }
+}
+
+fn list_sourcemaps(store: &Mutex<PulseStore>, req: &ApiRequest) -> HttpResponse {
+    let release = req.query_param("release").filter(|s| !s.is_empty());
+    with_store(store, |s| {
+        s.list_sourcemaps(release)
+            .map(|sourcemaps| json!({ "sourcemaps": sourcemaps }))
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceMapUploadEnvelope {
+    #[serde(default)]
+    release: Option<String>,
+    url_path: String,
+    #[serde(default)]
+    debug_id: Option<String>,
+    map: serde_json::Value,
+}
+
+fn upload_sourcemap(store: &Mutex<PulseStore>, req: &ApiRequest) -> HttpResponse {
+    let decoded = match lumen_pulse_otlp::decompress(
+        &req.body,
+        req.content_encoding.as_deref(),
+        MAX_DECODED_BYTES,
+    ) {
+        Ok(decoded) => decoded,
+        Err(err) => return decompress_json_error(&err),
+    };
+
+    let (release, raw_url_path, explicit_debug_id, map_bytes) = if let Some(url_path) =
+        req.query_param("urlPath").filter(|s| !s.trim().is_empty())
+    {
+        (
+            req.query_param("release").unwrap_or("").trim().to_owned(),
+            url_path.to_owned(),
+            req.query_param("debugId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            decoded.into_owned(),
+        )
+    } else {
+        let wrapper: SourceMapUploadEnvelope = match serde_json::from_slice(&decoded) {
+            Ok(w) => w,
+            Err(err) => {
+                return json_reply(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "error": format!("expected ?urlPath= query parameter with raw source map JSON, or {{\"urlPath\", \"map\"}} body: {err}")
+                    }),
+                );
+            }
+        };
+        let bytes = match wrapper.map {
+            serde_json::Value::String(s) => s.into_bytes(),
+            other => match serde_json::to_vec(&other) {
+                Ok(v) => v,
+                Err(err) => {
+                    return json_reply(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": err.to_string() }),
+                    );
+                }
+            },
+        };
+        (
+            wrapper.release.unwrap_or_default().trim().to_owned(),
+            wrapper.url_path,
+            wrapper
+                .debug_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            bytes,
+        )
+    };
+
+    let parsed = match lumen_pulse_sourcemap::SourceMap::parse(&map_bytes) {
+        Ok(map) => map,
+        Err(err) => {
+            return json_reply(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+    let url_path = lumen_pulse_sourcemap::normalize_map_url_path(&raw_url_path);
+    if url_path == "/" {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "urlPath must identify an asset file" }),
+        );
+    }
+    let basename = lumen_pulse_sourcemap::asset_basename(&url_path);
+    let debug_id = explicit_debug_id.or_else(|| parsed.debug_id().map(str::to_owned));
+
+    let Ok(mut guard) = store.lock() else {
+        return lock_poisoned();
+    };
+    match guard.upsert_sourcemap(
+        &release,
+        &url_path,
+        &basename,
+        debug_id.as_deref(),
+        req.received_at_ms,
+        &map_bytes,
+    ) {
+        Ok(meta) => json_reply(StatusCode::CREATED, &meta),
+        Err(err) => storage_error(&err),
+    }
+}
+
+fn delete_sourcemap(store: &Mutex<PulseStore>, raw_id: &str) -> HttpResponse {
+    let Ok(id) = raw_id.parse::<i64>() else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": format!("invalid sourcemap id `{raw_id}`") }),
+        );
+    };
+    let Ok(mut guard) = store.lock() else {
+        return lock_poisoned();
+    };
+    match guard.delete_sourcemap(id) {
+        Ok(true) => json_reply(StatusCode::OK, &json!({ "deleted": true })),
+        Ok(false) => json_reply(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": format!("sourcemap `{id}` not found") }),
+        ),
+        Err(err) => storage_error(&err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SymbolicateBody {
+    #[serde(default)]
+    release: Option<String>,
+    #[serde(default)]
+    stack: Option<String>,
+    #[serde(default)]
+    frames: Option<Vec<lumen_pulse_sourcemap::StackFrame>>,
+}
+
+fn symbolicate_request(state: &AppState, req: &ApiRequest) -> HttpResponse {
+    let body: SymbolicateBody = match serde_json::from_slice(&req.body) {
+        Ok(body) => body,
+        Err(err) => return native_bad_request(&err),
+    };
+    let raw_frames = if let Some(frames) = body.frames {
+        frames
+    } else if let Some(stack) = &body.stack {
+        lumen_pulse_sourcemap::parse_js_stack(stack)
+    } else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "expected `stack` or `frames` field" }),
+        );
+    };
+    let frames = resolve_and_symbolicate(
+        &state.store,
+        &state.sourcemaps,
+        body.release.as_deref(),
+        &raw_frames,
+    );
+    let formatted = lumen_pulse_sourcemap::format_symbolicated_stack(&frames);
+    json_reply(
+        StatusCode::OK,
+        &json!({ "frames": frames, "formatted": formatted }),
+    )
+}
+
+fn decompress_json_error(err: &OtlpError) -> HttpResponse {
+    let status = match err {
+        OtlpError::UnsupportedContentEncoding(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        OtlpError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    json_reply(status, &json!({ "error": err.to_string() }))
 }
 
 /// Runs one ingest transaction under the store lock and returns its rowids with the live tail's
@@ -893,7 +1230,7 @@ fn preflight() -> HttpResponse {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type, content-encoding"),
+        HeaderValue::from_static("authorization, content-type, content-encoding, x-sentry-auth"),
     );
     headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
     response

@@ -62,6 +62,7 @@ description = "Export traces and logs with the official Node.js, Go, and Rust OT
 depends = ["install"]
 run = [
   "cargo build --release --locked -p lumen-pulse",
+  "pnpm --filter @lumen-pulse/web run build",
   "pnpm --filter @lumen-pulse/sdk-e2e run e2e",
 ]
 

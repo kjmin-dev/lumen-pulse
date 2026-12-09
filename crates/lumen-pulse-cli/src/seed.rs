@@ -198,6 +198,10 @@ pub fn seed_demo_data(store: &mut PulseStore, now_ms: i64) -> Result<SeedSummary
                 metric: metric.to_owned(),
                 value,
                 error_message: None,
+                error_stack: None,
+                trace_id: None,
+                release: None,
+                service: None,
             }
         })
         .collect();

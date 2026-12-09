@@ -16,6 +16,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { parseExportedTrace, TailRecorder, verifyStoredTrace, verifyTail } from './verify.ts';
+import { verifyViteSourcemapAndSentry } from './vite-sourcemap.ts';
 
 const run = promisify(execFile);
 const here = import.meta.dirname;
@@ -31,7 +32,10 @@ interface Variant {
 }
 
 const only = new Set(
-  (process.argv.find((a) => a.startsWith('--only='))?.slice('--only='.length) ?? 'node,go,rust')
+  (
+    process.argv.find((a) => a.startsWith('--only='))?.slice('--only='.length) ??
+    'node,go,rust,vite'
+  )
     .split(',')
     .filter(Boolean),
 );
@@ -118,7 +122,9 @@ const { base, stop } = await startServer();
 let failed = 0;
 try {
   const variants = await buildVariants();
-  if (variants.length === 0) throw new Error('no variants selected');
+  const runVite = only.has('vite');
+  if (variants.length === 0 && !runVite) throw new Error('no variants selected');
+  let total = variants.length + (runVite ? 1 : 0);
   for (const variant of variants) {
     let problems: string[];
     try {
@@ -134,7 +140,23 @@ try {
       console.log(`FAIL ${variant.label}\n  - ${problems.join('\n  - ')}`);
     }
   }
-  console.log(`${variants.length - failed}/${variants.length} SDK variants passed`);
+  if (runVite) {
+    let problems: string[];
+    try {
+      problems = await verifyViteSourcemapAndSentry(base);
+    } catch (error) {
+      problems = [error instanceof Error ? error.message : String(error)];
+    }
+    if (problems.length === 0) {
+      console.log('PASS Vite production source-map + RUM & Sentry bridge');
+    } else {
+      failed += 1;
+      console.log(
+        `FAIL Vite production source-map + RUM & Sentry bridge\n  - ${problems.join('\n  - ')}`,
+      );
+    }
+  }
+  console.log(`${total - failed}/${total} E2E variants passed`);
 } finally {
   stop();
 }

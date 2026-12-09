@@ -23,10 +23,11 @@ Instrumented Services & Browsers               lumen-pulse Binary (Rust + Hyper 
 │ OTel SDK traces (/v1/traces)    │──────────▶│ Ingest Router (/v1/traces, /logs, /rum)      │
 │ OTel SDK logs (/v1/logs)        │──────────▶│ lumen-pulse-otlp (Protobuf/JSON, gzip/zstd)  │
 │ @lumen-pulse/web (/v1/rum)      │──────────▶│ TailHub (in-memory DSL match, after commit)  │
+│ Sentry SDK (/api/*/envelope/)   │──────────▶│ SourceMapCache (ECMA-426 VLQ symbolication)  │
 └─────────────────────────────────┘           │ PulseStore (SQLite WAL + FTS5 + Deflate)     │
                                               │ lumen-pulse-query (DSL -> Bound SqlParams)   │
                                               └──────────────────────┬───────────────────────┘
-                                                                     │ /api/spans, /logs, /traces, /rollups, /heatmap, /tail (SSE)
+                                                                     │ /api/spans, /logs, /traces, /rollups, /heatmap, /sourcemaps, /tail (SSE)
                                                                      ▼
                                               ┌──────────────────────────────────────────────┐
                                               │ Micro-APM Console (React 19 + Vite)          │
@@ -97,7 +98,7 @@ stage      := "limit" uint_1_to_10000
 
 ## 8. Schema versioning
 
-`PRAGMA user_version` records the schema (`SCHEMA_VERSION = 3`). Opening a version-0 database that still has the original layout (spans keyed by `span_id` alone, whole-millisecond `duration_ms`) rebuilds `spans` in one transaction under the `(trace_id, span_id)` key with `duration_us = duration_ms * 1000`; logs, the FTS5 index, and RUM beacons are untouched. Version 3 replaces the `spans(trace_id)` and `spans(started_at_ms)` indexes with covering `(started_at_ms, duration_us)` and `(service, started_at_ms, duration_us)` indexes and `(service, status, duration_us)`, so heatmap scans never touch the table (§10); a version-2 database gets them in place. A database from a newer release is refused rather than modified.
+`PRAGMA user_version` records the schema (`SCHEMA_VERSION = 4`). Opening a version-0 database that still has the original layout (spans keyed by `span_id` alone, whole-millisecond `duration_ms`) rebuilds `spans` in one transaction under the `(trace_id, span_id)` key with `duration_us = duration_ms * 1000`; logs, the FTS5 index, and RUM beacons are untouched. Version 3 replaces the `spans(trace_id)` and `spans(started_at_ms)` indexes with covering `(started_at_ms, duration_us)` and `(service, started_at_ms, duration_us)` indexes and `(service, status, duration_us)`, so heatmap scans never touch the table (§10); a version-2 database gets them in place. Version 4 adds the `sourcemaps` table (`(release, url_path)` unique key, `basename`, optional `debug_id`, and zlib-deflated Source Map v3 JSON) in place for v0/v2/v3 databases. A database from a newer release is refused rather than modified.
 
 ## 9. Live tail (`GET /api/tail`)
 
@@ -133,4 +134,13 @@ GET /api/heatmap?q=&from=&to=&columns= ─▶ covering-index scan (started_at_ms
 
 - `serve --ingest-token <t>` (or `LUMEN_PULSE_INGEST_TOKEN`) requires `Authorization: Bearer <t>` on `POST /v1/traces` and `/v1/logs`, the header the OpenTelemetry SDKs send from `OTEL_EXPORTER_OTLP_HEADERS`. It is checked before the body is read. `POST /v1/rum` stays open because browser beacons cannot keep a secret.
 - `serve --read-token <t>` (or `LUMEN_PULSE_READ_TOKEN`) guards `/api/*`, the live tail included: scripts send the bearer token; the console posts it once to `POST /api/session` and receives a random per-process session cookie (`HttpOnly`, `SameSite=Strict`, `Path=/api`) that `fetch` and `EventSource` send on their own. `GET /api/session` reports `{required, authenticated}`; `DELETE` clears the cookie. A restart signs every console out, and the console returns to its sign-in form on any `401`.
+- `serve --sentry-key <k>` (or `LUMEN_PULSE_SENTRY_KEY`) guards `POST /api/{project}/envelope/` and `/store/`: Sentry SDKs send the public key in `X-Sentry-Auth` or `?sentry_key=`, checked in constant time before the body is read (`401` with CORS headers on mismatch). When `--sentry-key` is unset but `--ingest-token` is set, Sentry routes require `--ingest-token`; when neither is set, they stay open for local development. `POST /api/sourcemaps` accepts either `--ingest-token` (CI uploads) or `--read-token` / console session.
 - `/healthz` and CORS preflights stay open. Tokens and sessions are compared in constant time. Without a flag the routes stay open, as before. The tokens travel in plain HTTP headers: put a TLS-terminating proxy in front of a server others can reach.
+
+## 12. Source-map symbolication & Sentry DSN bridge
+
+- **Pure-Rust ECMA-426 decoder (`lumen-pulse-sourcemap`).** Parses Source Map v3 JSON (including indexed `sections`, `sourceRoot`, `sourcesContent`, `names`, and TC39 `debugId`) and decodes Base64 VLQ segments into a sorted `(gen_line, gen_col)` lookup table with O(log N) binary search and 3-line `pre_context`/`context_line`/`post_context` source snippets. Zero external crate dependencies beyond `serde`/`serde_json`/`thiserror`.
+- **Storage & resolution (`sourcemaps`, schema v4).** Uploaded source maps are validated with `SourceMap::parse`, zlib-deflated, and stored keyed by `(release, url_path)` without telemetry TTL pruning. Frame lookup resolves in strict priority: exact `debug_id` → exact `(release, url_path)` → exact `url_path` → unambiguous `basename` within the release. A bounded 16-entry LRU (`SourceMapCache`) caches parsed maps keyed by `(id, uploaded_at_ms)` so re-uploads invalidate immediately and idle RSS stays flat.
+- **`@lumen-pulse/web` unhandled exceptions.** `RumCollector.captureException()` and `installErrorHandlers()` record `JS_ERROR` beacons with raw `errorStack`, `release`, `service`, and `traceId` while keeping the browser bundle under 3 KB gzipped. On `POST /v1/rum`, `JS_ERROR` beacons are stored in `rum_events` and also symbolicated into correlated `ERROR` `LogRecord`s indexed in `logs_fts` and published to `/api/tail` in commit order.
+- **Sentry DSN bridge.** `POST /api/{project}/envelope/` (and legacy `/store/`) accepts newline-delimited Sentry envelopes (plain, `gzip`, `zstd`, or `deflate`), decodes `"event"` items (silently skipping non-event items like `session` / `client_report` with `200 {"id": ...}`), attaches `debug_meta.images` debug IDs, reverses Sentry's oldest-first frames to innermost-first, symbolicates locally, and writes correlated `LogRecord`s into `logs` + `logs_fts` + `/api/tail`.
+- **Management & CLI.** `POST/GET /api/sourcemaps`, `DELETE /api/sourcemaps/{id}`, `POST /api/symbolicate`, and `lumen-pulse sourcemaps upload|list|symbolicate` manage and verify maps locally without external SaaS uploads. The console renders expandable symbolicated stacks with inline source snippets inside matched logs and trace waterfalls, plus a collapsible Source Maps upload panel.

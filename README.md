@@ -12,15 +12,16 @@ Lumen Pulse replaces multi-gigabyte observability stacks (Grafana + Loki + Tempo
 
 ## Workspace layout
 
-| Path                         | Stack                                              | Purpose                                                                                                                           |
-| ---------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/lumen-pulse-query`   | Rust 1.100                                         | Pipe-filter DSL parser (`service:`, `status:`, `level:`, `duration:>150ms`, `"phrase" \| limit N`) and parameterized SQL compiler |
-| `crates/lumen-pulse-otlp`    | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP trace and log decoding (Protobuf and OTLP/JSON, gzip/zstd/deflate) into storage records with partial-success accounting |
-| `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | `PulseStore` for spans, FTS5 logs, RUM beacons, compressed attribute blobs, 10s latency rollups, and versioned schema migrations  |
-| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `seed`, `query`, `bench`): OTLP/RUM ingestion, query API, SSE live tail, and TTL retention  |
-| `packages/web`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` zero-dependency W3C `traceparent`, `RumCollector` (`sendBeacon`), and `@lumen-ticks/core` series formatter     |
-| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Micro-APM console: DSL span/log search, live tail, p50/p95 rollup chart, and trace waterfall with correlated logs                 |
-| `e2e/sdk`                    | Node.js, Go, and Rust OpenTelemetry SDKs           | `mise run e2e:sdk`: real SDK exporters against a real server, checking storage, query API, and live tail                          |
+| Path                           | Stack                                              | Purpose                                                                                                                           |
+| ------------------------------ | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-pulse-query`     | Rust 1.100                                         | Pipe-filter DSL parser (`service:`, `status:`, `level:`, `duration:>150ms`, `"phrase" \| limit N`) and parameterized SQL compiler |
+| `crates/lumen-pulse-otlp`      | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP trace and log decoding (Protobuf and OTLP/JSON, gzip/zstd/deflate) into storage records with partial-success accounting |
+| `crates/lumen-pulse-sourcemap` | Rust 1.100                                         | Pure-Rust ECMA-426 Source Map v3 VLQ parser, JS stack trace symbolicator, and Sentry envelope/store decoder                       |
+| `crates/lumen-pulse-storage`   | Rust 1.100, SQLite WAL + FTS5, Deflate             | `PulseStore` for spans, FTS5 logs, RUM beacons, compressed attributes & source maps, 10s rollups, and versioned migrations        |
+| `crates/lumen-pulse-cli`       | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `seed`, `query`, `bench`): OTLP/RUM ingestion, query API, SSE live tail, and TTL retention  |
+| `packages/web`                 | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` zero-dependency W3C `traceparent`, `RumCollector` (`sendBeacon`), and `@lumen-ticks/core` series formatter     |
+| `apps/console`                 | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Micro-APM console: DSL span/log search, live tail, p50/p95 rollup chart, and trace waterfall with correlated logs                 |
+| `e2e/sdk`                      | Node.js, Go, and Rust OpenTelemetry SDKs           | `mise run e2e:sdk`: real SDK exporters against a real server, checking storage, query API, and live tail                          |
 
 ## Quickstart
 
@@ -57,19 +58,22 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # or http/json
 export OTEL_EXPORTER_OTLP_COMPRESSION=gzip         # optional; zstd also accepted
 ```
 
-| Route                  | Accepts                                                                                                                                     |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /v1/traces`      | OTLP `ExportTraceServiceRequest` as `application/x-protobuf` or `application/json`, optional `gzip`/`zstd`/`deflate`; JSON arrays           |
-| `POST /v1/logs`        | OTLP `ExportLogsServiceRequest` (same encodings); log records keep their `trace_id` for trace correlation                                   |
-| `POST /v1/rum`         | `@lumen-pulse/web` `RumCollector` batches (any content type, so `navigator.sendBeacon` needs no CORS preflight)                             |
-| `GET /api/spans?q=`    | Pipe-filter DSL span search; `from`/`to` (epoch ms), `minUs`/`maxUs` (µs), and `sort=newest\|slowest` narrow it                             |
-| `GET /api/logs?q=`     | Pipe-filter DSL log search; text terms use FTS5 phrases                                                                                     |
-| `GET /api/traces/{id}` | One trace's spans and correlated logs                                                                                                       |
-| `GET /api/rollups`     | 10s p50/p95/max buckets; `service`, `sinceMs`, and `combined=true` (all services merged) parameters                                         |
-| `GET /api/heatmap?q=`  | Span counts per time column × log latency row (8 per doubling) with each column's slowest exemplars; `from`, `to`, `columns`                |
-| `GET /api/tail?q=`     | Server-Sent Events live tail of spans and logs matching the DSL as they commit; `kind=spans\|logs` narrows it; resumes from `Last-Event-ID` |
-| `GET /api/stats`       | Stored span, log, and RUM counts, and open live-tail streams                                                                                |
-| `/api/session`         | `GET` whether `--read-token` sign-in is needed; `POST {"token": …}` signs the console in; `DELETE` signs out                                |
+| Route                           | Accepts                                                                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/traces`               | OTLP `ExportTraceServiceRequest` as `application/x-protobuf` or `application/json`, optional `gzip`/`zstd`/`deflate`; JSON arrays           |
+| `POST /v1/logs`                 | OTLP `ExportLogsServiceRequest` (same encodings); log records keep their `trace_id` for trace correlation                                   |
+| `POST /v1/rum`                  | `@lumen-pulse/web` `RumCollector` batches (any content type, so `navigator.sendBeacon` needs no CORS preflight)                             |
+| `GET /api/spans?q=`             | Pipe-filter DSL span search; `from`/`to` (epoch ms), `minUs`/`maxUs` (µs), and `sort=newest\|slowest` narrow it                             |
+| `GET /api/logs?q=`              | Pipe-filter DSL log search; text terms use FTS5 phrases                                                                                     |
+| `GET /api/traces/{id}`          | One trace's spans and correlated logs                                                                                                       |
+| `GET /api/rollups`              | 10s p50/p95/max buckets; `service`, `sinceMs`, and `combined=true` (all services merged) parameters                                         |
+| `GET /api/heatmap?q=`           | Span counts per time column × log latency row (8 per doubling) with each column's slowest exemplars; `from`, `to`, `columns`                |
+| `GET /api/tail?q=`              | Server-Sent Events live tail of spans and logs matching the DSL as they commit; `kind=spans\|logs` narrows it; resumes from `Last-Event-ID` |
+| `GET /api/stats`                | Stored span, log, RUM, and source-map counts, and open live-tail streams                                                                    |
+| `GET/POST /api/sourcemaps`      | List or upload ECMA-426 Source Map v3 artifacts (`?release=&urlPath=`, gzip/zstd/deflate); `DELETE /api/sourcemaps/{id}` removes one        |
+| `POST /api/symbolicate`         | Symbolicate a minified JS `stack` or `frames` payload against stored source maps                                                            |
+| `POST /api/{project}/envelope/` | Sentry-compatible DSN envelope endpoint (and `/store/`); symbolicates events locally into FTS5 logs & live tail (`--sentry-key`)            |
+| `/api/session`                  | `GET` whether `--read-token` sign-in is needed; `POST {"token": …}` signs the console in; `DELETE` signs out                                |
 
 Ingestion answers with OTLP responses (`partialSuccess` when spans with invalid IDs are rejected) and `google.rpc.Status` errors, and allows cross-origin browser exporters. See [docs/design.md](docs/design.md#6-otlphttp-ingestion) for the field mapping.
 
@@ -83,12 +87,17 @@ The console's latency heatmap (`@lumen-ticks/core` on WebGPU, falling back to We
 
 `mise run e2e:sdk` (CI job `SDK interop`, needs Go) exports a three-level trace and span-correlated logs with the official Node.js, Go, and Rust OpenTelemetry SDKs (Protobuf and JSON; none, gzip, and zstd compression) to a real server and checks the stored trace tree, the DSL search endpoints, and a live-tail subscription.
 
-## Browser RUM & W3C Trace Context
+## Browser RUM, source maps & Sentry DSN bridge
 
 ```ts
 import { createTraceparent, RumCollector } from '@lumen-pulse/web';
 
-const rum = new RumCollector({ endpoint: 'http://127.0.0.1:4318/v1/rum' });
+const rum = new RumCollector({
+  endpoint: 'http://127.0.0.1:4318/v1/rum',
+  release: 'web@1.0.0',
+  service: 'checkout-web',
+});
+rum.installErrorHandlers(); // captures window errors & unhandled rejections
 rum.record({
   timestampMs: Date.now(),
   route: '/checkout',
@@ -97,6 +106,8 @@ rum.record({
   errorMessage: null,
 });
 ```
+
+Upload Vite production source maps locally (`lumen-pulse sourcemaps upload pulse.db --release web@1.0.0 dist/` or `POST /api/sourcemaps`), or point any Sentry SDK at `http://<sentry-key>@127.0.0.1:4318/<project>` (`serve --sentry-key <key>`). Minified stack frames are symbolicated locally into searchable FTS5 `ERROR` logs with embedded source snippets and trace correlation. See [docs/design.md](docs/design.md#12-source-map-symbolication--sentry-dsn-bridge).
 
 ## License
 

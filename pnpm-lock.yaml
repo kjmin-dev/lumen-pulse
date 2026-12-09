@@ -317,6 +317,9 @@ importers:
 
   e2e/sdk/node:
     devDependencies:
+      '@lumen-pulse/web':
+        specifier: workspace:*
+        version: link:../../../packages/web
       '@opentelemetry/api':
         specifier: 'catalog:'
         version: 1.10.0
@@ -365,6 +368,9 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 7.1.0-beta
+      vite:
+        specifier: 'catalog:'
+        version: 8.4.0(@types/node@26.6.11)(jiti@2.7.0)
 
   packages/web:
     devDependencies:

@@ -122,3 +122,80 @@ describe('RumCollector default transport', () => {
     }
   });
 });
+
+describe('RumCollector exception capture and global handlers', () => {
+  it('captures Error stack, release, service, and traceId', async () => {
+    const sent: (readonly RumBeaconEvent[])[] = [];
+    const collector = new RumCollector({
+      endpoint: '/v1/rum',
+      release: 'web@1.2.3',
+      service: 'checkout-web',
+      route: () => '/checkout',
+      transport: {
+        send: (_url, batch) => {
+          sent.push(batch);
+        },
+      },
+    });
+    const err = new RangeError('discount exceeds 100%');
+    collector.captureException(err, { traceId: '0af7651916cd43dd8448eb211c80319c' });
+    expect(collector.pendingCount()).toBe(1);
+    await collector.flush();
+    expect(sent).toHaveLength(1);
+    const beacon = sent[0]?.[0];
+    expect(beacon?.metric).toBe('JS_ERROR');
+    expect(beacon?.route).toBe('/checkout');
+    expect(beacon?.release).toBe('web@1.2.3');
+    expect(beacon?.service).toBe('checkout-web');
+    expect(beacon?.traceId).toBe('0af7651916cd43dd8448eb211c80319c');
+    expect(beacon?.errorMessage).toBe('RangeError: discount exceeds 100%');
+    expect(beacon?.errorStack).toContain('discount exceeds 100%');
+  });
+
+  it('installs and cleans up error and unhandledrejection listeners', () => {
+    const sent: RumBeaconEvent[] = [];
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const target = {
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    const emit = (type: string, ev: unknown) => {
+      for (const fn of listeners.get(type) ?? []) fn(ev);
+    };
+
+    const collector = new RumCollector({
+      endpoint: '/v1/rum',
+      release: 'web@2.0.0',
+      transport: {
+        send: (_url, batch) => {
+          sent.push(...batch);
+        },
+      },
+    });
+
+    const uninstall = collector.installErrorHandlers(target);
+    emit('error', {
+      message: 'Script error',
+      filename: 'https://shop.example.com/assets/index-abc.js',
+      lineno: 1,
+      colno: 42,
+    });
+    emit('unhandledrejection', { reason: new TypeError('boom') });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.errorStack).toContain('https://shop.example.com/assets/index-abc.js:1:42');
+    expect(sent[1]?.errorMessage).toBe('TypeError: boom');
+
+    uninstall();
+    emit('unhandledrejection', { reason: 'after uninstall' });
+    expect(sent).toHaveLength(2);
+  });
+});

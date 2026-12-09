@@ -19,6 +19,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 lumen-pulse-otlp.workspace = true
 lumen-pulse-query.workspace = true
+lumen-pulse-sourcemap.workspace = true
 lumen-pulse-storage.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true

@@ -262,7 +262,7 @@ async fn native_json_arrays_and_rum_beacons_are_accepted() {
     let stats = body_json(route(&store, &request(Method::GET, "/api/stats"))).await;
     assert_eq!(
         stats,
-        serde_json::json!({"spans": 1, "logs": 1, "rumEvents": 1, "tailSubscribers": 0})
+        serde_json::json!({"spans": 1, "logs": 1, "rumEvents": 1, "sourcemaps": 0, "tailSubscribers": 0})
     );
 
     let bad = route(&store, &post("/v1/rum", "application/json", b"{}".to_vec()));
@@ -620,7 +620,11 @@ async fn http_exchange(addr: std::net::SocketAddr, head: &str, body: &[u8]) -> (
     stream.write_all(head.as_bytes()).await.expect("head");
     stream.write_all(body).await.expect("body");
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.expect("read");
+    match stream.read_to_end(&mut raw).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        Err(err) => panic!("read: {err}"),
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -960,6 +964,7 @@ async fn tokens_guard_ingestion_and_reads() {
     let auth = Auth::new(AuthConfig {
         ingest_token: Some("ingest-123".to_owned()),
         read_token: Some("read-456".to_owned()),
+        sentry_key: None,
     })
     .expect("auth");
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1099,6 +1104,274 @@ async fn tokens_guard_ingestion_and_reads() {
     // Signing out clears the cookie.
     let (head, _) = exchange("DELETE /api/session HTTP/1.1\r\n".to_owned(), b"").await;
     assert!(head.contains("Max-Age=0"), "{head}");
+
+    stop_tx.send(()).expect("stop");
+    server.await.expect("join").expect("serve");
+}
+
+fn sample_sourcemap_json() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "version": 3,
+        "file": "index-abc123.js",
+        "sourceRoot": "../src/",
+        "sources": ["pricing.ts", "checkout.ts"],
+        "sourcesContent": [
+            "export function applyDiscount(price: number, pct: number) {\n  if (pct > 100) {\n    throw new RangeError('discount exceeds 100%');\n  }\n  return price * (1 - pct / 100);\n}\n",
+            "import { applyDiscount } from './pricing';\nexport function submitOrder() {\n  return applyDiscount(50, 150);\n}\n"
+        ],
+        "names": ["applyDiscount", "total"],
+        "debugId": "11111111-2222-3333-4444-555555555555",
+        "mappings": "AAEIA,oBACEC;ACHN"
+    }))
+    .expect("sourcemap json")
+}
+
+#[tokio::test]
+async fn sourcemap_crud_symbolicate_and_rum_exception_flow() {
+    let state = store();
+
+    // Invalid source map is rejected with 400.
+    let bad = route(
+        &state,
+        &post(
+            "/api/sourcemaps?release=1.0.0&urlPath=/assets/index-abc123.js",
+            "application/json",
+            br#"{"version":2,"mappings":""}"#.to_vec(),
+        ),
+    );
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Upload gzipped source map with `.map` suffix (normalized to `/assets/index-abc123.js`).
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&sample_sourcemap_json()).expect("write gz");
+    let compressed = gz.finish().expect("finish gz");
+    let mut upload_req = post(
+        "/api/sourcemaps?release=web@1.0.0&urlPath=/assets/index-abc123.js.map",
+        "application/json",
+        compressed,
+    );
+    upload_req.content_encoding = Some("gzip".to_owned());
+    let uploaded = route(&state, &upload_req);
+    assert_eq!(uploaded.status(), StatusCode::CREATED);
+    let meta = body_json(uploaded).await;
+    let map_id = meta["id"].as_i64().expect("id");
+    assert_eq!(meta["release"], "web@1.0.0");
+    assert_eq!(meta["urlPath"], "/assets/index-abc123.js");
+    assert_eq!(meta["debugId"], "11111111-2222-3333-4444-555555555555");
+
+    // List and stats reflect the uploaded map.
+    let listed = body_json(route(&state, &request(Method::GET, "/api/sourcemaps"))).await;
+    assert_eq!(listed["sourcemaps"].as_array().expect("arr").len(), 1);
+    let stats = body_json(route(&state, &request(Method::GET, "/api/stats"))).await;
+    assert_eq!(stats["sourcemaps"], 1);
+
+    // Direct POST /api/symbolicate works.
+    let sym_resp = route(
+        &state,
+        &post(
+            "/api/symbolicate",
+            "application/json",
+            serde_json::to_vec(&json!({
+                "release": "web@1.0.0",
+                "stack": "RangeError: discount exceeds 100%\n    at r (https://shop.example.com/assets/index-abc123.js:1:5)\n    at c (https://shop.example.com/assets/index-abc123.js:2:1)"
+            }))
+            .expect("json"),
+        ),
+    );
+    assert_eq!(sym_resp.status(), StatusCode::OK);
+    let sym = body_json(sym_resp).await;
+    assert_eq!(sym["frames"][0]["symbolicated"], true);
+    assert_eq!(sym["frames"][0]["filename"], "src/pricing.ts");
+    assert_eq!(sym["frames"][0]["lineno"], 3);
+    assert_eq!(sym["frames"][0]["function"], "applyDiscount");
+    assert_eq!(
+        sym["frames"][0]["contextLine"],
+        "    throw new RangeError('discount exceeds 100%');"
+    );
+
+    // RUM JS_ERROR beacon symbolicates into a correlated ERROR log searchable via FTS5.
+    let rum_body = serde_json::to_vec(&json!([
+        {
+            "timestampMs": 1_764_590_005_000_i64,
+            "route": "/checkout",
+            "metric": "JS_ERROR",
+            "value": 1,
+            "errorMessage": "RangeError: discount exceeds 100%",
+            "errorStack": "RangeError: discount exceeds 100%\n    at r (https://shop.example.com/assets/index-abc123.js:1:5)",
+            "traceId": TRACE_HEX,
+            "release": "web@1.0.0",
+            "service": "web-checkout"
+        }
+    ]))
+    .expect("rum");
+    let rum_resp = route(&state, &post("/v1/rum", "text/plain", rum_body));
+    assert_eq!(rum_resp.status(), StatusCode::ACCEPTED);
+
+    // FTS5 search finds the exception by its original TypeScript file & function name!
+    let logs = body_json(route(
+        &state,
+        &request(Method::GET, "/api/logs?q=service:web-checkout+pricing.ts"),
+    ))
+    .await;
+    let list = logs["logs"].as_array().expect("logs");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["severity"], "ERROR");
+    assert_eq!(list[0]["traceId"], TRACE_HEX);
+    assert_eq!(list[0]["attributes"]["lumen.kind"], "exception");
+    assert_eq!(list[0]["attributes"]["exception.source"], "rum");
+    assert_eq!(list[0]["attributes"]["exception.symbolicated"], true);
+    assert_eq!(
+        list[0]["attributes"]["exception.frames"][0]["filename"],
+        "src/pricing.ts"
+    );
+
+    // Delete source map.
+    let del = route(
+        &state,
+        &request(Method::DELETE, &format!("/api/sourcemaps/{map_id}")),
+    );
+    assert_eq!(del.status(), StatusCode::OK);
+    let del_again = route(
+        &state,
+        &request(Method::DELETE, &format!("/api/sourcemaps/{map_id}")),
+    );
+    assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn sentry_envelope_and_store_bridge_symbolicate_and_correlate() {
+    let state = store();
+    // Upload source map via JSON wrapper body.
+    let wrapper = serde_json::to_vec(&json!({
+        "release": "web@2.0.0",
+        "urlPath": "/assets/index-abc123.js",
+        "map": serde_json::from_slice::<Value>(&sample_sourcemap_json()).expect("val")
+    }))
+    .expect("wrapper");
+    assert_eq!(
+        route(
+            &state,
+            &post("/api/sourcemaps", "application/json", wrapper)
+        )
+        .status(),
+        StatusCode::CREATED
+    );
+
+    let event_json = serde_json::to_string(&json!({
+        "event_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+        "timestamp": 1_764_590_010.5,
+        "level": "error",
+        "platform": "javascript",
+        "release": "web@2.0.0",
+        "contexts": { "trace": { "trace_id": TRACE_HEX } },
+        "exception": {
+            "values": [{
+                "type": "RangeError",
+                "value": "discount exceeds 100%",
+                "stacktrace": {
+                    "frames": [
+                        { "filename": "https://shop.example.com/assets/index-abc123.js", "function": "c", "lineno": 2, "colno": 1 },
+                        { "filename": "https://shop.example.com/assets/index-abc123.js", "function": "r", "lineno": 1, "colno": 5 }
+                    ]
+                }
+            }]
+        }
+    }))
+    .expect("event");
+    let envelope = format!(
+        "{{\"event_id\":\"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4\"}}\n\
+         {{\"type\":\"session\"}}\n{{\"sid\":\"s1\"}}\n\
+         {{\"type\":\"event\",\"length\":{}}}\n{}\n",
+        event_json.len(),
+        event_json
+    );
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(envelope.as_bytes()).expect("gz");
+    let mut env_req = post(
+        "/api/shop-web/envelope/",
+        "application/x-sentry-envelope",
+        gz.finish().expect("finish"),
+    );
+    env_req.content_encoding = Some("gzip".to_owned());
+    let resp = route(&state, &env_req);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    let reply = body_json(resp).await;
+    assert_eq!(reply["id"], "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4");
+
+    // Stored as symbolicated ERROR log correlated to TRACE_HEX.
+    let trace = body_json(route(
+        &state,
+        &request(Method::GET, &format!("/api/traces/{TRACE_HEX}")),
+    ))
+    .await;
+    let logs = trace["logs"].as_array().expect("logs");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["service"], "shop-web");
+    assert_eq!(logs[0]["attributes"]["exception.source"], "sentry");
+    assert_eq!(logs[0]["attributes"]["exception.symbolicated"], true);
+    assert_eq!(
+        logs[0]["attributes"]["exception.frames"][0]["filename"],
+        "src/pricing.ts"
+    );
+    assert_eq!(
+        logs[0]["attributes"]["exception.frames"][1]["filename"],
+        "src/checkout.ts"
+    );
+}
+
+#[tokio::test]
+async fn sentry_key_is_checked_before_body_over_tcp() {
+    use crate::auth::{Auth, AuthConfig};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shared: SharedStore = Arc::new(Mutex::new(PulseStore::open_in_memory().expect("store")));
+    let auth = Auth::new(AuthConfig {
+        ingest_token: None,
+        read_token: Some("read-secret".to_owned()),
+        sentry_key: Some("dsn-key-99".to_owned()),
+    })
+    .expect("auth");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with_auth(listener, shared, auth, async {
+        let _ = stop_rx.await;
+    }));
+
+    // Unauthenticated oversized Sentry POST gets 401 before body is read (not 413).
+    let oversized = format!(
+        "POST /api/1/envelope/ HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        MAX_BODY_BYTES + 1024
+    );
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(oversized.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw).await;
+    let head = String::from_utf8_lossy(&raw);
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+
+    // Valid `?sentry_key=dsn-key-99` succeeds even though `--read-token` is set on `/api/*`.
+    let body = "{\"event_id\":\"1234\"}\n{\"type\":\"session\"}\n{\"sid\":\"1\"}\n";
+    let ok_req = format!(
+        "POST /api/1/envelope/?sentry_key=dsn-key-99 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(ok_req.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    match stream.read_to_end(&mut raw).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        Err(err) => panic!("read: {err}"),
+    }
+    let resp = String::from_utf8_lossy(&raw);
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains("\"id\":\"1234\""), "{resp}");
 
     stop_tx.send(()).expect("stop");
     server.await.expect("join").expect("serve");

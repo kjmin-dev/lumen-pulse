@@ -2,6 +2,7 @@ mod auth;
 mod bench;
 mod seed;
 mod server;
+mod symbolicate;
 mod tail;
 
 use std::net::SocketAddr;
@@ -68,6 +69,16 @@ enum Command {
         #[arg(long, env = "LUMEN_PULSE_READ_TOKEN", hide_env_values = true,
               value_parser = clap::builder::NonEmptyStringValueParser::new())]
         read_token: Option<String>,
+        /// Require this Sentry DSN public key (`X-Sentry-Auth` or `?sentry_key=`) on
+        /// `/api/{project}/envelope/` and `/api/{project}/store/`.
+        #[arg(long, env = "LUMEN_PULSE_SENTRY_KEY", hide_env_values = true,
+              value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        sentry_key: Option<String>,
+    },
+    /// Upload, list, or apply ECMA-426 source maps stored in a database.
+    Sourcemaps {
+        #[command(subcommand)]
+        action: SourcemapCommand,
     },
     /// Measure the `docs/design.md` performance gates; exits non-zero if any gate fails.
     Bench {
@@ -89,6 +100,41 @@ enum Command {
         /// Spans spread over one hour for the latency-heatmap gate (0 skips it).
         #[arg(long, default_value_t = 1_000_000)]
         heatmap_spans: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SourcemapCommand {
+    /// Upload one `.map` file or recursively scan a Vite `dist/` directory into the database.
+    Upload {
+        /// Path to the SQLite database file.
+        db: PathBuf,
+        /// Release identifier (e.g. `web@1.2.3`).
+        #[arg(long, default_value = "")]
+        release: String,
+        /// URL path prefix prepended to each discovered asset path (e.g. `/` or `/app/`).
+        #[arg(long, default_value = "/")]
+        url_prefix: String,
+        /// Path to a single `.map` file or build output directory (e.g. `dist/`).
+        path: PathBuf,
+    },
+    /// List source maps stored in the database as JSON.
+    List {
+        /// Path to the SQLite database file.
+        db: PathBuf,
+        /// Filter by release identifier.
+        #[arg(long)]
+        release: Option<String>,
+    },
+    /// Symbolicate a minified JS stack trace locally against source maps in the database.
+    Symbolicate {
+        /// Path to the SQLite database file.
+        db: PathBuf,
+        /// Release identifier to prefer when resolving source maps.
+        #[arg(long)]
+        release: Option<String>,
+        /// Raw JS `Error.stack` text.
+        stack: String,
     },
 }
 
@@ -131,10 +177,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             prune_interval_secs,
             ingest_token,
             read_token,
+            sentry_key,
         } => {
             let auth = Auth::new(AuthConfig {
                 ingest_token,
                 read_token,
+                sentry_key,
             })?;
             let store = if db.as_os_str() == ":memory:" {
                 PulseStore::open_in_memory()?
@@ -154,6 +202,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Duration::from_secs(prune_interval_secs),
             ))?;
         }
+        Command::Sourcemaps { action } => run_sourcemaps(action)?,
         Command::Bench {
             span_batches,
             log_rows,
@@ -206,4 +255,89 @@ async fn serve(
         eprintln!("lumen-pulse: shutting down");
     })
     .await
+}
+
+fn run_sourcemaps(action: SourcemapCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        SourcemapCommand::Upload {
+            db,
+            release,
+            url_prefix,
+            path,
+        } => {
+            let mut store = PulseStore::open(&db)?;
+            let mut files = Vec::new();
+            let base_dir = if path.is_dir() {
+                collect_map_files(&path, &mut files)?;
+                path.as_path()
+            } else {
+                files.push(path.clone());
+                path.parent().unwrap_or_else(|| std::path::Path::new(""))
+            };
+            let now = server::now_ms();
+            let prefix = url_prefix.trim_end_matches('/');
+            let mut uploaded = 0_usize;
+            for file in files {
+                let raw = std::fs::read(&file)?;
+                let parsed = lumen_pulse_sourcemap::SourceMap::parse(&raw)?;
+                let rel = file.strip_prefix(base_dir).unwrap_or(&file);
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                let combined = format!("{prefix}/{}", rel_slash.trim_start_matches('/'));
+                let url_path = lumen_pulse_sourcemap::normalize_map_url_path(&combined);
+                let basename = lumen_pulse_sourcemap::asset_basename(&url_path);
+                store.upsert_sourcemap(
+                    release.trim(),
+                    &url_path,
+                    &basename,
+                    parsed.debug_id(),
+                    now,
+                    &raw,
+                )?;
+                uploaded += 1;
+            }
+            println!(
+                "Uploaded {uploaded} source map(s) into {} (release={})",
+                db.display(),
+                if release.is_empty() {
+                    "<none>"
+                } else {
+                    release.as_str()
+                }
+            );
+        }
+        SourcemapCommand::List { db, release } => {
+            let store = PulseStore::open(&db)?;
+            let maps = store.list_sourcemaps(release.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&maps)?);
+        }
+        SourcemapCommand::Symbolicate { db, release, stack } => {
+            let store = Mutex::new(PulseStore::open(&db)?);
+            let cache = symbolicate::SourceMapCache::new();
+            let raw_frames = lumen_pulse_sourcemap::parse_js_stack(&stack);
+            let frames = symbolicate::resolve_and_symbolicate(
+                &store,
+                &cache,
+                release.as_deref(),
+                &raw_frames,
+            );
+            println!(
+                "{}",
+                lumen_pulse_sourcemap::format_symbolicated_stack(&frames)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn collect_map_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_map_files(&path, out)?;
+        } else if path.extension().is_some_and(|e| e == "map") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }

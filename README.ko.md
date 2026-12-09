@@ -12,15 +12,16 @@
 
 ## 구성
 
-| 경로                         | 스택                                               | 역할                                                                                                       |
-| ---------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `crates/lumen-pulse-query`   | Rust 1.100                                         | 파이프 필터 쿼리 DSL 파서 및 파라미터 바인딩 SQL 컴파일러                                                  |
-| `crates/lumen-pulse-otlp`    | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP 트레이스·로그 디코더 (Protobuf·OTLP/JSON, gzip/zstd/deflate) 및 부분 성공 집계                   |
-| `crates/lumen-pulse-storage` | Rust 1.100, SQLite WAL + FTS5, Deflate             | 스팬·FTS5 로그·RUM 이벤트 압축 저장소, 10초 레이턴시 롤업, 버전 관리 스키마 마이그레이션                   |
-| `crates/lumen-pulse-cli`     | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` 단일 실행 파일 (`serve`, `seed`, `query`, `bench`), 수집·조회 API, SSE 라이브 테일, TTL 보존 |
-| `packages/web`               | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` 무의존성 W3C `traceparent` 생성기, `RumCollector`, 차트 시리즈 어댑터                   |
-| `apps/console`               | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | DSL 스팬·로그 검색, 라이브 테일, p50/p95 롤업 차트, WebGPU 레이턴시 히트맵, 트레이스 워터폴 콘솔           |
-| `e2e/sdk`                    | Node.js·Go·Rust OpenTelemetry SDK                  | `mise run e2e:sdk`: 실제 SDK로 실제 서버에 전송해 저장·조회 API·라이브 테일을 검증                         |
+| 경로                           | 스택                                               | 역할                                                                                                       |
+| ------------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-pulse-query`     | Rust 1.100                                         | 파이프 필터 쿼리 DSL 파서 및 파라미터 바인딩 SQL 컴파일러                                                  |
+| `crates/lumen-pulse-otlp`      | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP 트레이스·로그 디코더 (Protobuf·OTLP/JSON, gzip/zstd/deflate) 및 부분 성공 집계                   |
+| `crates/lumen-pulse-sourcemap` | Rust 1.100                                         | 순수 Rust ECMA-426 Source Map v3 VLQ 파서, JS 스택 심볼리제이션, Sentry envelope/store 디코더              |
+| `crates/lumen-pulse-storage`   | Rust 1.100, SQLite WAL + FTS5, Deflate             | 스팬·FTS5 로그·RUM·소스맵 압축 저장소, 10초 레이턴시 롤업, 버전 관리 스키마 마이그레이션                   |
+| `crates/lumen-pulse-cli`       | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` 단일 실행 파일 (`serve`, `seed`, `query`, `bench`), 수집·조회 API, SSE 라이브 테일, TTL 보존 |
+| `packages/web`                 | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` 무의존성 W3C `traceparent` 생성기, `RumCollector`, 차트 시리즈 어댑터                   |
+| `apps/console`                 | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | DSL 스팬·로그 검색, 라이브 테일, p50/p95 롤업 차트, WebGPU 레이턴시 히트맵, 트레이스 워터폴 콘솔           |
+| `e2e/sdk`                      | Node.js·Go·Rust OpenTelemetry SDK                  | `mise run e2e:sdk`: 실제 SDK로 실제 서버에 전송해 저장·조회 API·라이브 테일을 검증                         |
 
 ## 시작하기
 
@@ -54,6 +55,8 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # 또는 http/json
 `GET /api/tail?q=<DSL>`은 조건에 맞는 스팬과 로그를 WAL에 커밋되는 즉시 Server-Sent Events로 실시간 전달합니다. 콘솔의 라이브 테일 패널이 이 스트림을 사용하며, 연결이 끊겼다가 다시 붙으면 `Last-Event-ID`부터 그사이 커밋된 레코드를 저장소에서 재생합니다. 자세한 내용은 [설계 문서](docs/design.md#9-live-tail-get-apitail)를 참고하세요.
 
 `GET /api/heatmap?q=<DSL>`은 시간 열 × 로그 레이턴시 행(2배마다 8행)별 스팬 수와 열마다 가장 느린 칸의 예시 스팬(exemplar)을 돌려줍니다. 콘솔 히트맵에서 영역을 드래그하면 확대와 함께 가장 느린 스팬 목록이 열리고, 이상치 군집이면 미리 받아 둔 트레이스 워터폴이 한 프레임 안에 표시됩니다. 자세한 내용은 [설계 문서](docs/design.md#10-latency-heatmap-get-apiheatmap)를 참고하세요.
+
+Vite 프로덕션 빌드의 소스맵은 `lumen-pulse sourcemaps upload pulse.db --release web@1.0.0 dist/` 또는 `POST /api/sourcemaps`로 로컬 저장소에 올릴 수 있으며, `@lumen-pulse/web`의 `installErrorHandlers()` / `captureException()`이나 Sentry SDK(`http://<sentry-key>@127.0.0.1:4318/<project>`, `serve --sentry-key`)로 들어온 minified 스택 트레이스를 외부 SaaS 없이 로컬에서 원본 TypeScript 파일·줄·코드 스니펫으로 심볼리제이션합니다. 자세한 내용은 [설계 문서](docs/design.md#12-source-map-symbolication--sentry-dsn-bridge)를 참고하세요.
 
 `mise run bench`는 릴리스 빌드에서 성능 게이트(히트맵 100만 스팬 p95, 라이브 테일 2,000 이벤트/초 p99 포함)를 측정하고, 목표를 놓치면 실패합니다. `mise run e2e:sdk`는 공식 Node.js·Go·Rust OpenTelemetry SDK로 실제 서버에 전송해 트레이스 트리, 검색 API, 라이브 테일을 검증합니다 (Go 필요).
 

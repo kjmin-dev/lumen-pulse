@@ -11,6 +11,7 @@
 //! <https://sqlite.org/wal.html#walresetbug>). A test pins the bundled version.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use rusqlite::{Connection, OpenFlags};
 const TRIGGER_FRAMES: i64 = 1_000;
 /// Backstop: the commit that brings the WAL to this length (32 MiB) checkpoints it after all. A
 /// writer that commits during every background pass would otherwise never let the WAL restart.
-const BACKSTOP_FRAMES: i64 = 8_192;
+pub(crate) const BACKSTOP_FRAMES: i64 = 8_192;
 /// Passive passes in a row before waiting for the next commit. Each pass only copies what was
 /// committed during the previous one, so they quickly catch up with the writer.
 const CATCH_UP_PASSES: usize = 4;
@@ -39,6 +40,8 @@ struct Shared {
     /// Held during a pass. SQLite allows one checkpoint at a time and a `PASSIVE` one gives up
     /// instead of waiting, so the backstop waits here for the thread's pass to end.
     pass: Mutex<()>,
+    /// WAL length at which a commit checkpoints, normally [`BACKSTOP_FRAMES`].
+    backstop: AtomicI64,
 }
 
 impl Shared {
@@ -54,7 +57,8 @@ impl Shared {
 
     /// Brings the database up to date with the WAL if enough of it is pending.
     fn catch_up(&self, conn: &Connection) -> rusqlite::Result<()> {
-        if wal_checkpoint(conn, "NOOP")?.pending() < TRIGGER_FRAMES {
+        let trigger = TRIGGER_FRAMES.min(self.backstop.load(Ordering::Relaxed) / 2);
+        if wal_checkpoint(conn, "NOOP")?.pending() < trigger {
             return Ok(());
         }
         for _ in 0..CATCH_UP_PASSES {
@@ -91,7 +95,10 @@ impl Checkpointer {
     /// checkpoints.
     pub(crate) fn spawn(path: &Path, writer: &Connection) -> std::io::Result<Self> {
         let conn = connect(path).map_err(std::io::Error::other)?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            backstop: AtomicI64::new(BACKSTOP_FRAMES),
+            ..Shared::default()
+        });
         let thread = std::thread::Builder::new()
             .name("lumen-pulse-checkpoint".to_owned())
             .spawn({
@@ -113,12 +120,19 @@ impl Checkpointer {
         })
     }
 
+    /// Lowers the WAL length at which a commit checkpoints (see [`BACKSTOP_FRAMES`]).
+    pub(crate) fn set_backstop(&self, frames: i64) {
+        self.shared
+            .backstop
+            .store(frames.clamp(1, BACKSTOP_FRAMES), Ordering::Relaxed);
+    }
+
     /// Call after every commit on `writer`: wakes the thread, or checkpoints right here once the
     /// WAL has reached the backstop. Nothing commits meanwhile, so that pass covers the whole
     /// WAL and the next commit restarts it.
     pub(crate) fn committed(&self, writer: &Connection) {
-        let full =
-            wal_checkpoint(writer, "NOOP").is_ok_and(|frames| frames.total >= BACKSTOP_FRAMES);
+        let backstop = self.shared.backstop.load(Ordering::Relaxed);
+        let full = wal_checkpoint(writer, "NOOP").is_ok_and(|frames| frames.total >= backstop);
         if full {
             // The data is committed either way; a failed pass is retried by the next commit.
             let _ = self.shared.passive_pass(writer);

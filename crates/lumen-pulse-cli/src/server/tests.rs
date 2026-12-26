@@ -1,4 +1,5 @@
 use std::io::Write as _;
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -259,10 +260,14 @@ async fn native_json_arrays_and_rum_beacons_are_accepted() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(response.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
 
-    let stats = body_json(route(&store, &request(Method::GET, "/api/stats"))).await;
+    let mut stats = body_json(route(&store, &request(Method::GET, "/api/stats"))).await;
+    let disk = stats["disk"].take();
+    assert!(disk["usedBytes"].as_u64().is_some_and(|b| b > 0), "{disk}");
+    assert_eq!(disk["maxBytes"], Value::Null);
     assert_eq!(
         stats,
-        serde_json::json!({"spans": 1, "logs": 1, "rumEvents": 1, "sourcemaps": 0, "tailSubscribers": 0})
+        serde_json::json!({"spans": 1, "logs": 1, "rumEvents": 1, "sourcemaps": 0,
+                           "tailSubscribers": 0, "disk": null, "backup": null})
     );
 
     let bad = route(&store, &post("/v1/rum", "application/json", b"{}".to_vec()));
@@ -968,10 +973,11 @@ async fn tokens_guard_ingestion_and_reads() {
     })
     .expect("auth");
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_with_auth(
+    let server = tokio::spawn(serve_with(
         listener,
         Arc::clone(&shared),
         auth,
+        None,
         async {
             let _ = stop_rx.await;
         },
@@ -1339,7 +1345,7 @@ async fn sentry_key_is_checked_before_body_over_tcp() {
     })
     .expect("auth");
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_with_auth(listener, shared, auth, async {
+    let server = tokio::spawn(serve_with(listener, shared, auth, None, async {
         let _ = stop_rx.await;
     }));
 
@@ -1375,4 +1381,23 @@ async fn sentry_key_is_checked_before_body_over_tcp() {
 
     stop_tx.send(()).expect("stop");
     server.await.expect("join").expect("serve");
+}
+
+#[tokio::test]
+async fn stats_report_the_disk_limit_and_backup_health() {
+    let mut store = PulseStore::open_in_memory().expect("open");
+    store.set_max_disk_bytes(Some(200_000_000)).expect("limit");
+    let status = SharedBackupStatus::default();
+    let state = AppState {
+        backup: Some(Arc::clone(&status)),
+        ..AppState::new(Arc::new(Mutex::new(store)))
+    };
+    status.lock().expect("status").last_error = Some("refused".to_owned());
+    let stats = body_json(route(&state, &request(Method::GET, "/api/stats"))).await;
+    assert_eq!(stats["disk"]["maxBytes"], 200_000_000);
+    assert_eq!(
+        stats["backup"],
+        serde_json::json!({"lastSuccessMs": null, "lastError": "refused", "segments": 0,
+                           "uploadedBytes": 0})
+    );
 }

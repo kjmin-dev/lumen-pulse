@@ -1187,3 +1187,55 @@ fn a_file_backed_store_checkpoints_in_the_background_and_reopens_whole() {
     let memory = PulseStore::open_in_memory().expect("memory");
     assert!(memory.checkpointer.is_none());
 }
+
+#[test]
+fn migrates_v4_databases_to_v5_with_a_stable_database_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("v4.db");
+    {
+        let mut store = PulseStore::open(&path).expect("open");
+        store
+            .ingest_spans(&[span("t1", "s1", None, 5)])
+            .expect("ingest span");
+        store
+            .ingest_logs(&[log(6, Some("t1"), "existing v4 log")])
+            .expect("ingest log");
+    }
+    Connection::open(&path)
+        .expect("db")
+        .execute_batch("DROP TABLE meta; PRAGMA user_version = 4;")
+        .expect("downgrade to v4");
+
+    let mut store = PulseStore::open(&path).expect("migrate v4 -> v5");
+    assert_eq!(store.schema_version().expect("version"), SCHEMA_VERSION);
+    assert_eq!(store.counts().expect("counts"), (1, 1, 0));
+    assert_eq!(store.max_rowids().expect("max"), (1, 1));
+    let rowids = store
+        .ingest_spans_with_rowids(&[span("t1", "s2", Some("s1"), 7)])
+        .expect("ingest");
+    assert_eq!(rowids, [2]);
+
+    let id = store.database_id().expect("id");
+    assert_eq!(id.len(), 28);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    drop(store);
+    let store = PulseStore::open(&path).expect("reopen");
+    assert_eq!(store.database_id().expect("id"), id);
+    let other = PulseStore::open_in_memory().expect("other");
+    assert_ne!(other.database_id().expect("id"), id);
+}
+
+#[test]
+fn latency_rows_equal_the_logarithm() {
+    let by_logarithm = |us: u64| (8.0 * (us as f64).log2()).floor() as i32;
+    for us in 1..=200_000 {
+        assert_eq!(latency_row(us), by_logarithm(us), "{us}");
+    }
+    // Both sides of every row edge, up to 13 days.
+    for row in 0..320 {
+        let edge = row_lower_us(row).ceil() as u64;
+        for us in edge.saturating_sub(1).max(1)..=edge + 1 {
+            assert_eq!(latency_row(us), by_logarithm(us), "{us}");
+        }
+    }
+}

@@ -7,6 +7,7 @@ rust = { version = "1.100.0", profile = "minimal", components = "rustfmt,clippy"
 go = "1.27.2"
 actionlint = "1.7.12"
 shellcheck = "0.11.0"
+"aqua:versity/versitygw" = "1.12.0"
 
 [tasks.install]
 description = "Install JavaScript workspace dependencies"
@@ -79,6 +80,11 @@ run = "cargo build --release --locked --manifest-path e2e/sdk/rust/Cargo.toml"
 description = "Export traces and logs with the official Node.js, Go, and Rust OTel SDKs to a real server and verify storage, query API, and live tail"
 depends = ["e2e:build:server", "e2e:build:web", "e2e:build:go", "e2e:build:rust"]
 run = "pnpm --filter @lumen-pulse/sdk-e2e run e2e"
+
+[tasks."e2e:backup"]
+description = "Back a real server up to a real S3-compatible server (versitygw), restore it, and compare query answers"
+depends = ["install", "e2e:build:server"]
+run = "pnpm --filter @lumen-pulse/sdk-e2e run e2e:backup"
 
 [tasks.check]
 description = "Run every check enforced in CI"

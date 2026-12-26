@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "e2e": "node src/run.ts",
+    "e2e:backup": "node src/backup.ts",
     "typecheck": "tsrs --noEmit"
   },
   "devDependencies": {

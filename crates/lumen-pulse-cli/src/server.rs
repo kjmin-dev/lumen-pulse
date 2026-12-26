@@ -11,7 +11,7 @@
 //! | `GET /api/rollups`          | 10s p50/p95/max buckets (`service`, `sinceMs`, `combined=true`)   |
 //! | `GET /api/heatmap?q=`       | Span counts per time column × log latency row, with exemplars    |
 //! | `GET /api/tail?q=&kind=`    | Server-Sent Events live tail of matching spans/logs ([`crate::tail`]) |
-//! | `GET /api/stats`            | Stored row counts                                                |
+//! | `GET /api/stats`            | Stored row counts, disk use, and backup status                   |
 //! | `/api/session`              | `GET` whether a sign-in is needed; `POST {token}` signs in; `DELETE` |
 //! | `GET /healthz`              | Liveness                                                         |
 //!
@@ -21,8 +21,8 @@
 //! ([`crate::auth`]).
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -47,6 +47,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::auth::{Access, Auth, SentryEndpoint, cleared_session_cookie, parse_sentry_route};
+use crate::backup::SharedBackupStatus;
 use crate::symbolicate::{
     SourceMapCache, exception_log_from_rum, exception_log_from_sentry, resolve_and_symbolicate,
 };
@@ -69,6 +70,8 @@ pub struct AppState {
     pub tail: TailHub,
     pub auth: Auth,
     pub sourcemaps: SourceMapCache,
+    /// `None` without `--backup-url`.
+    pub backup: Option<SharedBackupStatus>,
 }
 
 impl AppState {
@@ -90,6 +93,7 @@ impl AppState {
             tail: TailHub::starting_at(start),
             auth,
             sourcemaps: SourceMapCache::new(),
+            backup: None,
         }
     }
 }
@@ -127,17 +131,21 @@ pub async fn serve(
     store: SharedStore,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    serve_with_auth(listener, store, Auth::disabled(), shutdown).await
+    serve_with(listener, store, Auth::disabled(), None, shutdown).await
 }
 
-/// [`serve`] with access control.
-pub async fn serve_with_auth(
+/// [`serve`] with access control, and the status of backups for `/api/stats`.
+pub async fn serve_with(
     listener: TcpListener,
     store: SharedStore,
     auth: Auth,
+    backup: Option<SharedBackupStatus>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let state = Arc::new(AppState::with_auth(store, auth));
+    let state = Arc::new(AppState {
+        backup,
+        ..AppState::with_auth(store, auth)
+    });
     tokio::pin!(shutdown);
     loop {
         let (stream, _) = tokio::select! {
@@ -156,31 +164,6 @@ pub async fn serve_with_auth(
                 .serve_connection(TokioIo::new(stream), svc)
                 .await;
         });
-    }
-}
-
-/// Runs a retention pass every `every`, deleting telemetry older than `retention`.
-pub async fn retention_loop(store: SharedStore, retention: Duration, every: Duration) {
-    let mut ticker = tokio::time::interval(every);
-    loop {
-        ticker.tick().await;
-        let store = Arc::clone(&store);
-        let cutoff_ms =
-            now_ms().saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
-        let outcome = tokio::task::spawn_blocking(move || {
-            let mut guard = store.lock().map_err(|_| "store lock poisoned".to_owned())?;
-            guard.prune_older_than(cutoff_ms).map_err(|e| e.to_string())
-        })
-        .await;
-        match outcome {
-            Ok(Ok(report)) if report.total() > 0 => eprintln!(
-                "lumen-pulse retention: pruned {} spans, {} logs, {} RUM events older than {cutoff_ms}",
-                report.spans, report.logs, report.rum_events
-            ),
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => eprintln!("lumen-pulse retention: prune failed: {err}"),
-            Err(err) => eprintln!("lumen-pulse retention: prune task failed: {err}"),
-        }
     }
 }
 
@@ -575,12 +558,20 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
         "/api/stats" => with_store(store, |s| {
             let (spans, logs, rum_events) = s.counts()?;
             let sourcemaps = s.sourcemap_count()?;
+            let backup = state.backup.as_ref().map(|status| {
+                status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            });
             Ok(json!({
                 "spans": spans,
                 "logs": logs,
                 "rumEvents": rum_events,
                 "sourcemaps": sourcemaps,
                 "tailSubscribers": state.tail.subscriber_count(),
+                "disk": s.disk_usage()?,
+                "backup": backup,
             }))
         }),
         p => match p.strip_prefix("/api/traces/") {
@@ -693,9 +684,13 @@ fn storage_error(err: &StorageError) -> HttpResponse {
     // parameter (FTS5 terms as escaped phrases), so SQLite errors are server-side.
     let status = match err {
         StorageError::Query(_) => StatusCode::BAD_REQUEST,
+        StorageError::SourcemapsFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
         StorageError::Sqlite(_)
         | StorageError::Json(_)
         | StorageError::Io(_)
+        | StorageError::DiskLimitTooSmall { .. }
+        | StorageError::InUse
+        | StorageError::UnsupportedSegment { .. }
         | StorageError::UnsupportedSchema { .. } => StatusCode::INTERNAL_SERVER_ERROR,
     };
     json_reply(status, &json!({ "error": err.to_string() }))

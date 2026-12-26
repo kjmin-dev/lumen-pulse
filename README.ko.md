@@ -12,16 +12,17 @@
 
 ## 구성
 
-| 경로                           | 스택                                               | 역할                                                                                                       |
-| ------------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `crates/lumen-pulse-query`     | Rust 1.100                                         | 파이프 필터 쿼리 DSL 파서 및 파라미터 바인딩 SQL 컴파일러                                                  |
-| `crates/lumen-pulse-otlp`      | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP 트레이스·로그 디코더 (Protobuf·OTLP/JSON, gzip/zstd/deflate) 및 부분 성공 집계                   |
-| `crates/lumen-pulse-sourcemap` | Rust 1.100                                         | 순수 Rust ECMA-426 Source Map v3 VLQ 파서, JS 스택 심볼리제이션, Sentry envelope/store 디코더              |
-| `crates/lumen-pulse-storage`   | Rust 1.100, SQLite WAL + FTS5, Deflate             | 스팬·FTS5 로그·RUM·소스맵 압축 저장소, 10초 레이턴시 롤업, 버전 관리 스키마 마이그레이션                   |
-| `crates/lumen-pulse-cli`       | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` 단일 실행 파일 (`serve`, `seed`, `query`, `bench`), 수집·조회 API, SSE 라이브 테일, TTL 보존 |
-| `packages/web`                 | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` 무의존성 W3C `traceparent` 생성기, `RumCollector`, 차트 시리즈 어댑터                   |
-| `apps/console`                 | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | DSL 스팬·로그 검색, 라이브 테일, p50/p95 롤업 차트, WebGPU 레이턴시 히트맵, 트레이스 워터폴 콘솔           |
-| `e2e/sdk`                      | Node.js·Go·Rust OpenTelemetry SDK                  | `mise run e2e:sdk`: 실제 SDK로 실제 서버에 전송해 저장·조회 API·라이브 테일을 검증                         |
+| 경로                           | 스택                                               | 역할                                                                                                                    |
+| ------------------------------ | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-pulse-query`     | Rust 1.100                                         | 파이프 필터 쿼리 DSL 파서 및 파라미터 바인딩 SQL 컴파일러                                                               |
+| `crates/lumen-pulse-otlp`      | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP 트레이스·로그 디코더 (Protobuf·OTLP/JSON, gzip/zstd/deflate) 및 부분 성공 집계                                |
+| `crates/lumen-pulse-sourcemap` | Rust 1.100                                         | 순수 Rust ECMA-426 Source Map v3 VLQ 파서, JS 스택 심볼리제이션, Sentry envelope/store 디코더                           |
+| `crates/lumen-pulse-storage`   | Rust 1.100, SQLite WAL + FTS5, Deflate             | 스팬·FTS5 로그·RUM·소스맵 압축 저장소, 10초 레이턴시 롤업, 버전 관리 스키마 마이그레이션                                |
+| `crates/lumen-pulse-backup`    | Rust 1.100, `ureq`, `rustls`                       | S3·R2·S3 호환 저장소로의 증분 백업과 복원                                                                               |
+| `crates/lumen-pulse-cli`       | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` 단일 실행 파일 (`serve`, `query`, `backup`, `restore` 등), 수집·조회 API, SSE 라이브 테일, 용량·기간 보존 |
+| `packages/web`                 | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` 무의존성 W3C `traceparent` 생성기, `RumCollector`, 차트 시리즈 어댑터                                |
+| `apps/console`                 | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | DSL 스팬·로그 검색, 라이브 테일, p50/p95 롤업 차트, WebGPU 레이턴시 히트맵, 트레이스 워터폴 콘솔                        |
+| `e2e/sdk`                      | Node.js·Go·Rust OpenTelemetry SDK                  | `mise run e2e:sdk`: 실제 SDK로 실제 서버에 전송해 저장·조회 API·라이브 테일을 검증                                      |
 
 ## 시작하기
 
@@ -38,6 +39,25 @@ cargo run -p lumen-pulse -- seed pulse.db
 cargo run -p lumen-pulse -- serve --db pulse.db --listen 127.0.0.1:4318
 pnpm dev:console
 ```
+
+## 디스크 한도와 백업
+
+```sh
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+lumen-pulse serve --db pulse.db --max-disk-gb 20 \
+  --backup-url s3://my-bucket/pulse \
+  --backup-endpoint https://<account>.r2.cloudflarestorage.com   # AWS S3는 생략
+
+lumen-pulse restore s3://my-bucket/pulse restored.db \
+  --backup-endpoint https://<account>.r2.cloudflarestorage.com
+```
+
+- `--max-disk-gb`는 `--retention-hours`와 별개로, 오래된 데이터부터 지워 DB와 WAL을 이 크기 안에 유지합니다. 최솟값은 0.1입니다. 기존 DB보다 작은 한도로 시작하면 넘치는 데이터는 삭제됩니다.
+- `--backup-url`은 시작할 때, 그리고 `--backup-interval-secs`(기본 300초)마다 새로 쌓인 데이터만 올립니다. `lumen-pulse backup pulse.db s3://…`는 같은 작업을 한 번만 실행합니다.
+- `--backup-retention-hours`를 지정하지 않으면 백업을 계속 보관합니다.
+- 리전은 `--backup-region` 또는 `AWS_REGION`으로 지정합니다. 기본값은 `us-east-1`이고, 엔드포인트를 지정하면 `auto`입니다.
+
+디스크 사용량과 백업 상태는 `GET /api/stats`와 콘솔 상단에 표시됩니다. 자세한 내용은 [설계 문서](docs/design.md#13-disk-ring---max-disk-gb)를 참고하세요.
 
 ## OpenTelemetry 데이터 전송
 

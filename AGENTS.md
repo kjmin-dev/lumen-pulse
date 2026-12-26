@@ -4,17 +4,18 @@
 
 ## Directory map
 
-| Path                           | Ownership                                                                                                                 |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `crates/lumen-pulse-query`     | Pure query DSL lexer/parser and parameterized SQL clause generator. Depends on neither SQLite nor HTTP                    |
-| `crates/lumen-pulse-otlp`      | OTLP/HTTP trace and log decoding (Protobuf via `prost` + OTLP/JSON, gzip/zstd/deflate) into storage records               |
-| `crates/lumen-pulse-sourcemap` | Pure-Rust ECMA-426 Source Map v3 parser, JS stack trace symbolicator, and Sentry envelope/store decoder                   |
-| `crates/lumen-pulse-storage`   | `PulseStore` SQLite WAL + FTS5 engine, deflate attribute & source-map codec, percentile rollups, heatmap, and TTL pruning |
-| `crates/lumen-pulse-cli`       | `lumen-pulse` HTTP server (ingestion, query API, `/api/tail` SSE live tail) and CLI (`serve`, `seed`, `query`, `bench`)   |
-| `packages/web`                 | `@lumen-pulse/web`: W3C `traceparent`, `RumCollector`, client filter parser, and `@lumen-ticks/core` rollup mapper        |
-| `apps/console`                 | `@lumen-pulse/console`: Micro-APM web UI                                                                                  |
-| `e2e/sdk`                      | Real Node.js, Go, and Rust OpenTelemetry SDK exporters driven by `e2e/sdk/node/src/run.ts` against a real server          |
-| `docs/design.md`               | Canonical storage, query compiler, and rollup design                                                                      |
+| Path                           | Ownership                                                                                                                                            |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-pulse-query`     | Pure query DSL lexer/parser and parameterized SQL clause generator. Depends on neither SQLite nor HTTP                                               |
+| `crates/lumen-pulse-otlp`      | OTLP/HTTP trace and log decoding (Protobuf via `prost` + OTLP/JSON, gzip/zstd/deflate) into storage records                                          |
+| `crates/lumen-pulse-sourcemap` | Pure-Rust ECMA-426 Source Map v3 parser, JS stack trace symbolicator, and Sentry envelope/store decoder                                              |
+| `crates/lumen-pulse-storage`   | `PulseStore` SQLite WAL + FTS5 engine, deflate attribute & source-map codec, percentile rollups, heatmap, age/size ring pruning, and backup segments |
+| `crates/lumen-pulse-backup`    | Incremental segment backups to S3/R2 (SigV4 client over `ureq`), and restore                                                                         |
+| `crates/lumen-pulse-cli`       | `lumen-pulse` HTTP server (ingestion, query API, `/api/tail` SSE live tail) and CLI (`serve`, `seed`, `query`, `backup`, `restore`, `bench`)         |
+| `packages/web`                 | `@lumen-pulse/web`: W3C `traceparent`, `RumCollector`, client filter parser, and `@lumen-ticks/core` rollup mapper                                   |
+| `apps/console`                 | `@lumen-pulse/console`: Micro-APM web UI                                                                                                             |
+| `e2e/sdk`                      | Real Node.js, Go, and Rust OpenTelemetry SDK exporters driven by `e2e/sdk/node/src/run.ts` against a real server                                     |
+| `docs/design.md`               | Canonical storage, query compiler, and rollup design                                                                                                 |
 
 ## Engineering invariants
 
@@ -26,6 +27,8 @@
 6. **Tokens before bodies.** `--ingest-token`, `--read-token`, and `--sentry-key` are checked in `server::handle` before a request body is read, compared in constant time, and never logged; `/healthz`, CORS preflights, and `/v1/rum` stay open.
 7. **Schema changes bump `SCHEMA_VERSION`** in `lumen-pulse-storage` with an in-place migration from every older version and a test that opens a database in the old layout.
 8. **No `fsync` on the commit path.** WAL checkpoints run on `lumen-pulse-storage`'s checkpoint thread; every new write path must call `PulseStore::committed()` after its commit. Keep the bundled SQLite at 3.51.3 or newer (WAL-reset corruption bug).
+9. **Bounded disk.** With `--max-disk-gb`, every write path calls `PulseStore::make_room` before its transaction, and nothing may hold a read transaction open across network I/O (it would hold the WAL back).
+10. **Rowids are cursors.** Live tails and backups continue from rowids, so they must never be reused or renumbered: `prune_batch` records the last `spans` rowid, and anything that may renumber rows (`VACUUM`) rotates the database id.
 
 ## Commands
 
@@ -40,3 +43,4 @@
 | Validate GitHub workflows  | `mise run check:workflows`    |
 | Measure performance gates  | `mise run bench`              |
 | Run real-SDK interop tests | `mise run e2e:sdk` (needs Go) |
+| Run S3 backup tests        | `mise run e2e:backup`         |

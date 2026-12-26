@@ -7,7 +7,7 @@ Single-binary OpenTelemetry micro-APM for traces, FTS5 full-text logs, Web Vital
 Lumen Pulse replaces multi-gigabyte observability stacks (Grafana + Loki + Tempo + Prometheus) on single-node servers, Coolify/Kamal deployments, and local development machines with a `<20 MB` Rust binary backed by SQLite WAL. Span and log attributes are deflate-compressed, log bodies are indexed in SQLite FTS5, 10-second p50/p95/max latency rollups feed `@lumen-ticks/core` charts directly, and a pipe-filter query DSL compiles exclusively into bound SQL parameters.
 
 - [Storage and query compiler design](docs/design.md) — SQLite WAL + FTS5 vs. bundled DuckDB verdicts, pipe-filter DSL grammar, rollup percentiles, and RUM correlation.
-- [Roadmap and acceptance gates](ROADMAP.md) — OTLP/Protobuf, SSE live tail, retention ring, and performance targets.
+- [Roadmap and acceptance gates](ROADMAP.md) — OTLP/Protobuf, SSE live tail, retention ring, backups, and performance targets.
 - [Repository rules](AGENTS.md) — crate/package boundaries, SQL parameterization invariants, and `mise` tasks.
 
 ## Workspace layout
@@ -17,8 +17,9 @@ Lumen Pulse replaces multi-gigabyte observability stacks (Grafana + Loki + Tempo
 | `crates/lumen-pulse-query`     | Rust 1.100                                         | Pipe-filter DSL parser (`service:`, `status:`, `level:`, `duration:>150ms`, `"phrase" \| limit N`) and parameterized SQL compiler |
 | `crates/lumen-pulse-otlp`      | Rust 1.100, `prost`, Flate2, `ruzstd`              | OTLP/HTTP trace and log decoding (Protobuf and OTLP/JSON, gzip/zstd/deflate) into storage records with partial-success accounting |
 | `crates/lumen-pulse-sourcemap` | Rust 1.100                                         | Pure-Rust ECMA-426 Source Map v3 VLQ parser, JS stack trace symbolicator, and Sentry envelope/store decoder                       |
-| `crates/lumen-pulse-storage`   | Rust 1.100, SQLite WAL + FTS5, Deflate             | `PulseStore` for spans, FTS5 logs, RUM beacons, compressed attributes & source maps, 10s rollups, and versioned migrations        |
-| `crates/lumen-pulse-cli`       | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `seed`, `query`, `bench`): OTLP/RUM ingestion, query API, SSE live tail, and TTL retention  |
+| `crates/lumen-pulse-storage`   | Rust 1.100, SQLite WAL + FTS5, Deflate             | `PulseStore` for spans, FTS5 logs, RUM beacons, compressed attributes & source maps, 10s rollups, size/age ring, and migrations   |
+| `crates/lumen-pulse-backup`    | Rust 1.100, `ureq`, `rustls`                       | Incremental backups to S3, R2, and S3-compatible storage, and restore                                                             |
+| `crates/lumen-pulse-cli`       | Rust 1.100, Hyper, Tokio, Clap                     | `lumen-pulse` single binary (`serve`, `query`, `backup`, `restore`, …): ingestion, query API, SSE live tail, and ring retention   |
 | `packages/web`                 | TypeScript 7.1 (`tsrs`)                            | `@lumen-pulse/web` zero-dependency W3C `traceparent`, `RumCollector` (`sendBeacon`), and `@lumen-ticks/core` series formatter     |
 | `apps/console`                 | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Micro-APM console: DSL span/log search, live tail, p50/p95 rollup chart, and trace waterfall with correlated logs                 |
 | `e2e/sdk`                      | Node.js, Go, and Rust OpenTelemetry SDKs           | `mise run e2e:sdk`: real SDK exporters against a real server, checking storage, query API, and live tail                          |
@@ -48,6 +49,25 @@ Launch the Micro-APM web console (the Vite dev server proxies `/api` to `LUMEN_P
 pnpm dev:console
 ```
 
+## Disk limit and backups
+
+```sh
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+lumen-pulse serve --db pulse.db --max-disk-gb 20 \
+  --backup-url s3://my-bucket/pulse \
+  --backup-endpoint https://<account>.r2.cloudflarestorage.com   # omit for AWS S3
+
+lumen-pulse restore s3://my-bucket/pulse restored.db \
+  --backup-endpoint https://<account>.r2.cloudflarestorage.com
+```
+
+- `--max-disk-gb` keeps the database and its WAL within that size by deleting the oldest telemetry first, on top of `--retention-hours`. The minimum is 0.1. Starting with a limit below the size of an existing database deletes what does not fit.
+- `--backup-url` uploads what is new at startup and every `--backup-interval-secs` (default 300), so a lost disk costs at most that much telemetry. `lumen-pulse backup pulse.db s3://…` does the same once.
+- Backups are kept forever unless you set `--backup-retention-hours`.
+- `--backup-region` (or `AWS_REGION`) defaults to `us-east-1`, and to `auto` with an endpoint. For R2, pass `--backup-region auto` if `AWS_REGION` is set to something else.
+
+`GET /api/stats` and the console header show disk use and whether backups succeed. See [docs/design.md](docs/design.md#13-disk-ring---max-disk-gb) for how both work.
+
 ## Sending OpenTelemetry data
 
 `lumen-pulse serve` listens on the standard OTLP/HTTP port, so unmodified OpenTelemetry SDKs and Collectors export to it with only an endpoint setting:
@@ -69,7 +89,7 @@ export OTEL_EXPORTER_OTLP_COMPRESSION=gzip         # optional; zstd also accepte
 | `GET /api/rollups`              | 10s p50/p95/max buckets; `service`, `sinceMs`, and `combined=true` (all services merged) parameters                                         |
 | `GET /api/heatmap?q=`           | Span counts per time column × log latency row (8 per doubling) with each column's slowest exemplars; `from`, `to`, `columns`                |
 | `GET /api/tail?q=`              | Server-Sent Events live tail of spans and logs matching the DSL as they commit; `kind=spans\|logs` narrows it; resumes from `Last-Event-ID` |
-| `GET /api/stats`                | Stored span, log, RUM, and source-map counts, and open live-tail streams                                                                    |
+| `GET /api/stats`                | Stored span, log, RUM, and source-map counts, open live-tail streams, disk use, and backup status                                           |
 | `GET/POST /api/sourcemaps`      | List or upload ECMA-426 Source Map v3 artifacts (`?release=&urlPath=`, gzip/zstd/deflate); `DELETE /api/sourcemaps/{id}` removes one        |
 | `POST /api/symbolicate`         | Symbolicate a minified JS `stack` or `frames` payload against stored source maps                                                            |
 | `POST /api/{project}/envelope/` | Sentry-compatible DSN envelope endpoint (and `/store/`); symbolicates events locally into FTS5 logs & live tail (`--sentry-key`)            |

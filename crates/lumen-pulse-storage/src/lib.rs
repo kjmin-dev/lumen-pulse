@@ -11,20 +11,23 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::checkpoint::Checkpointer;
+use crate::retention::{DiskLimit, last_span_rowid, max_span_rowid};
 
 mod checkpoint;
 mod heatmap;
+mod retention;
 pub use heatmap::{
     EXEMPLAR_CELLS_PER_COLUMN, HeatmapError, HeatmapExemplar, HeatmapWindow, HeatmapWindowError,
     LatencyHeatmap, MAX_HEATMAP_COLUMNS, MAX_HEATMAP_RANGE_MS, ROWS_PER_OCTAVE, latency_row,
     row_lower_us,
 };
+pub use retention::{DiskUsage, MIN_DISK_BYTES, database_disk_bytes};
 
 pub const ROLLUP_BUCKET_MS: i64 = 10_000;
 /// `PRAGMA user_version` of the current schema. Version 0 is either a fresh database or the
 /// pre-versioning layout (spans keyed by `span_id` alone, whole-millisecond durations), which
 /// [`PulseStore::open`] migrates in place.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 /// Upper bound of the writer's page cache, filled on demand (SQLite's default is 2 MiB). A
 /// 5,000-span batch dirties more pages than the default holds, so SQLite wrote pages to the WAL
 /// mid-transaction, read them back, and wrote them again.
@@ -46,6 +49,10 @@ pub enum StorageError {
         "database schema version {found} is newer than this lumen-pulse supports ({SCHEMA_VERSION})"
     )]
     UnsupportedSchema { found: i64 },
+    #[error("disk limit of {max_bytes} bytes is below the minimum of {MIN_DISK_BYTES}")]
+    DiskLimitTooSmall { max_bytes: u64 },
+    #[error("source maps may use at most {max_bytes} bytes, half of the disk limit")]
+    SourcemapsFull { max_bytes: i64 },
 }
 
 /// Records a live tail missed, from [`PulseStore::spans_after`] / [`PulseStore::logs_after`].
@@ -198,6 +205,14 @@ impl PruneReport {
     }
 }
 
+impl std::ops::AddAssign for PruneReport {
+    fn add_assign(&mut self, other: Self) {
+        self.spans += other.spans;
+        self.logs += other.logs;
+        self.rum_events += other.rum_events;
+    }
+}
+
 /// Upper bound on spans returned for a single trace waterfall.
 pub const MAX_TRACE_SPANS: u32 = 10_000;
 /// Upper bound on correlated logs returned with a single trace.
@@ -228,6 +243,7 @@ pub struct PulseStore {
     checkpointer: Option<Checkpointer>,
     conn: Connection,
     deflate: AttrCompressors,
+    disk_limit: Option<DiskLimit>,
 }
 
 /// Spans are keyed by `(trace_id, span_id)`: span ids are only unique within a trace. The
@@ -245,6 +261,10 @@ const SPANS_DDL_V2: &str = "CREATE TABLE IF NOT EXISTS spans_v2 (
                  PRIMARY KEY (trace_id, span_id)
              );";
 
+/// A new database's id: creation time, so that ids sort by age, plus 64 random bits.
+const NEW_DATABASE_ID: &str = "printf('%012x', CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                               || lower(hex(randomblob(8)))";
+
 const SPAN_COLUMNS: &str = "trace_id, span_id, parent_span_id, service, name, status,
                     started_at_ms, duration_us, attrs_deflate";
 const LOG_COLUMNS: &str =
@@ -257,6 +277,7 @@ impl PulseStore {
             checkpointer: None,
             conn,
             deflate: AttrCompressors::default(),
+            disk_limit: None,
         };
         store.init_schema()?;
         store.start_checkpointer();
@@ -283,6 +304,7 @@ impl PulseStore {
             checkpointer: None,
             conn,
             deflate: AttrCompressors::default(),
+            disk_limit: None,
         };
         store.init_schema()?;
         Ok(store)
@@ -378,7 +400,18 @@ impl PulseStore {
              CREATE INDEX IF NOT EXISTS idx_sourcemaps_release_path ON sourcemaps(release, url_path);
              CREATE INDEX IF NOT EXISTS idx_sourcemaps_path ON sourcemaps(url_path, uploaded_at_ms DESC);
              CREATE INDEX IF NOT EXISTS idx_sourcemaps_basename ON sourcemaps(basename, release);
-             CREATE INDEX IF NOT EXISTS idx_sourcemaps_debug_id ON sourcemaps(debug_id) WHERE debug_id IS NOT NULL;",
+             CREATE INDEX IF NOT EXISTS idx_sourcemaps_debug_id ON sourcemaps(debug_id) WHERE debug_id IS NOT NULL;
+
+             CREATE TABLE IF NOT EXISTS meta (
+                 key TEXT PRIMARY KEY,
+                 value ANY NOT NULL
+             ) WITHOUT ROWID;",
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('database_id', {NEW_DATABASE_ID})"
+            ),
+            [],
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -404,17 +437,25 @@ impl PulseStore {
         spans: &[SpanRecord],
     ) -> Result<Vec<i64>, StorageError> {
         let attributes = self.deflate.compress_all(spans, |span| &span.attributes)?;
-        let tx = self.conn.transaction()?;
+        let payload = spans.iter().zip(&attributes).map(|(span, attributes)| {
+            span.trace_id.len() + span.span_id.len() + span.name.len() + attributes.len()
+        });
+        self.make_room(spans.len(), payload.sum());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Only after pruning took the newest rowids; an explicit rowid makes inserts much slower.
+        let last_rowid = last_span_rowid(&tx)?;
+        let mut first_rowid = (max_span_rowid(&tx)? < last_rowid).then_some(last_rowid + 1);
         let mut rowids = Vec::with_capacity(spans.len());
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO spans (
-                    trace_id, span_id, parent_span_id, service, name, status,
-                    started_at_ms, duration_us, attrs_deflate
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?;
+            let mut stmt = tx.prepare_cached(&format!(
+                "INSERT OR REPLACE INTO spans ({SPAN_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+            ))?;
             for (span, compressed) in spans.iter().zip(&attributes) {
-                rowids.push(stmt.insert(params![
+                let duration_us = i64::try_from(span.duration_us()).unwrap_or(i64::MAX);
+                let values = params![
                     span.trace_id,
                     span.span_id,
                     span.parent_span_id,
@@ -422,9 +463,18 @@ impl PulseStore {
                     span.name,
                     span.status,
                     span.started_at_ms,
-                    i64::try_from(span.duration_us()).unwrap_or(i64::MAX),
+                    duration_us,
                     compressed,
-                ])?);
+                ];
+                rowids.push(match first_rowid.take() {
+                    Some(rowid) => tx
+                        .prepare(&format!(
+                            "INSERT OR REPLACE INTO spans ({SPAN_COLUMNS}, rowid)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, {rowid})"
+                        ))?
+                        .insert(values)?,
+                    None => stmt.insert(values)?,
+                });
             }
         }
         tx.commit()?;
@@ -443,6 +493,11 @@ impl PulseStore {
         logs: &[LogRecord],
     ) -> Result<Vec<i64>, StorageError> {
         let attributes = self.deflate.compress_all(logs, |log| &log.attributes)?;
+        let payload = logs
+            .iter()
+            .zip(&attributes)
+            .map(|(log, attributes)| log.body.len() + attributes.len());
+        self.make_room(logs.len(), payload.sum());
         let tx = self.conn.transaction()?;
         let mut rowids = Vec::with_capacity(logs.len());
         {
@@ -470,15 +525,33 @@ impl PulseStore {
         Ok(rowids)
     }
 
-    /// The largest span rowid and log id stored (0 for an empty table): where a live tail's
-    /// cursor starts.
+    /// The largest span rowid and log id ever used (0 if none), pruned rows included: where a
+    /// live tail's cursor starts.
     pub fn max_rowids(&self) -> Result<(i64, i64), StorageError> {
-        Ok(self.conn.query_row(
-            "SELECT (SELECT COALESCE(MAX(rowid), 0) FROM spans),
-                    (SELECT COALESCE(MAX(id), 0) FROM logs)",
+        let log = self.conn.query_row(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'logs'), 0)",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
+        )?;
+        Ok((last_span_rowid(&self.conn)?, log))
+    }
+
+    /// Identifies this database in backups; see [`Self::rotate_database_id`].
+    pub fn database_id(&self) -> Result<String, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT value FROM meta WHERE key = 'database_id'",
+            [],
+            |r| r.get(0),
         )?)
+    }
+
+    /// Gives the database a new id, so that its next backup starts from scratch.
+    pub(crate) fn rotate_database_id(&self) -> Result<(), StorageError> {
+        self.conn.execute(
+            &format!("UPDATE meta SET value = {NEW_DATABASE_ID} WHERE key = 'database_id'"),
+            [],
+        )?;
+        Ok(())
     }
 
     /// Spans `query` selects with rowids in `(after, upto]`, oldest first: the newest `limit`
@@ -590,6 +663,10 @@ impl PulseStore {
     }
 
     pub fn ingest_rum(&mut self, events: &[RumBeacon]) -> Result<usize, StorageError> {
+        let payload = events
+            .iter()
+            .map(|ev| ev.route.len() + ev.error_message.as_ref().map_or(0, String::len));
+        self.make_room(events.len(), payload.sum());
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -804,38 +881,6 @@ impl PulseStore {
         Ok(buckets)
     }
 
-    /// Deletes spans, logs (including their FTS5 index entries), and RUM beacons older than
-    /// `cutoff_ms` in one transaction.
-    pub fn prune_older_than(&mut self, cutoff_ms: i64) -> Result<PruneReport, StorageError> {
-        let tx = self.conn.transaction()?;
-        let spans = tx.execute(
-            "DELETE FROM spans WHERE started_at_ms < ?1",
-            params![cutoff_ms],
-        )?;
-        // `logs_fts` is an external-content table: remove index entries with the FTS5
-        // 'delete' command (which needs the original body) before deleting the rows.
-        tx.execute(
-            "INSERT INTO logs_fts (logs_fts, rowid, body)
-             SELECT 'delete', id, body FROM logs WHERE timestamp_ms < ?1",
-            params![cutoff_ms],
-        )?;
-        let logs = tx.execute(
-            "DELETE FROM logs WHERE timestamp_ms < ?1",
-            params![cutoff_ms],
-        )?;
-        let rum_events = tx.execute(
-            "DELETE FROM rum_events WHERE timestamp_ms < ?1",
-            params![cutoff_ms],
-        )?;
-        tx.commit()?;
-        self.committed();
-        Ok(PruneReport {
-            spans,
-            logs,
-            rum_events,
-        })
-    }
-
     /// Row counts for spans, logs, and RUM beacons, in that order.
     pub fn counts(&self) -> Result<(i64, i64, i64), StorageError> {
         Ok(self.conn.query_row(
@@ -865,6 +910,18 @@ impl PulseStore {
         raw_json: &[u8],
     ) -> Result<SourceMapMeta, StorageError> {
         let compressed = self.deflate.first().compress_bytes(raw_json)?;
+        if let Some(max_bytes) = self.disk_limit.map(DiskLimit::sourcemap_bytes) {
+            let others: i64 = self.conn.query_row(
+                "SELECT COALESCE(SUM(length(map_deflate)), 0) FROM sourcemaps
+                 WHERE NOT (release = ?1 AND url_path = ?2)",
+                [release, url_path],
+                |r| r.get(0),
+            )?;
+            if others + i64::try_from(compressed.len()).unwrap_or(i64::MAX) > max_bytes {
+                return Err(StorageError::SourcemapsFull { max_bytes });
+            }
+        }
+        self.make_room(1, compressed.len());
         let raw_bytes = i64::try_from(raw_json.len()).unwrap_or(i64::MAX);
         let clean_debug_id = debug_id.map(str::trim).filter(|s| !s.is_empty());
         let id: i64 = self.conn.query_row(

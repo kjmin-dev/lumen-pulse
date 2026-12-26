@@ -1,5 +1,6 @@
 mod auth;
 mod bench;
+mod maintenance;
 mod seed;
 mod server;
 mod symbolicate;
@@ -16,6 +17,7 @@ use lumen_pulse_storage::PulseStore;
 use tokio::net::TcpListener;
 
 use crate::auth::{Auth, AuthConfig};
+use crate::maintenance::Retention;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -60,6 +62,10 @@ enum Command {
         /// Seconds between retention passes.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         prune_interval_secs: u64,
+        /// Keep the database file and its WAL within this many gigabytes (10^9 bytes) by deleting
+        /// the oldest telemetry, whatever its age. Unlimited by default.
+        #[arg(long, env = "LUMEN_PULSE_MAX_DISK_GB", value_parser = parse_disk_gb)]
+        max_disk_gb: Option<u64>,
         /// Require `Authorization: Bearer <token>` on OTLP `/v1/traces` and `/v1/logs`
         /// (`/v1/rum` beacons stay open).
         #[arg(long, env = "LUMEN_PULSE_INGEST_TOKEN", hide_env_values = true,
@@ -100,6 +106,9 @@ enum Command {
         /// Spans spread over one hour for the latency-heatmap gate (0 skips it).
         #[arg(long, default_value_t = 1_000_000)]
         heatmap_spans: usize,
+        /// Events (half spans, half logs) spread over seven days for the disk-ring gate (0 skips it).
+        #[arg(long, default_value_t = 300_000)]
+        ring_events: usize,
     },
 }
 
@@ -136,6 +145,18 @@ enum SourcemapCommand {
         /// Raw JS `Error.stack` text.
         stack: String,
     },
+}
+
+/// `--max-disk-gb` in bytes.
+fn parse_disk_gb(value: &str) -> Result<u64, String> {
+    let gb: f64 = value.parse().map_err(|_| "expected a number".to_owned())?;
+    let min = lumen_pulse_storage::MIN_DISK_BYTES;
+    // Float-to-int `as` saturates; NaN becomes 0 and is refused with everything too small.
+    let bytes = (gb * 1e9) as u64;
+    if bytes < min {
+        return Err(format!("must be at least {}", min as f64 / 1e9));
+    }
+    Ok(bytes)
 }
 
 fn main() -> ExitCode {
@@ -175,6 +196,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             listen,
             retention_hours,
             prune_interval_secs,
+            max_disk_gb: max_disk_bytes,
             ingest_token,
             read_token,
             sentry_key,
@@ -184,23 +206,32 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 read_token,
                 sentry_key,
             })?;
-            let store = if db.as_os_str() == ":memory:" {
+            let mut store = if db.as_os_str() == ":memory:" {
                 PulseStore::open_in_memory()?
             } else {
                 PulseStore::open(&db)?
+            };
+            if let Some(max_bytes) = max_disk_bytes {
+                let pruned = store.set_max_disk_bytes(max_bytes)?;
+                if pruned.total() > 0 {
+                    eprintln!(
+                        "lumen-pulse retention: pruned {} spans, {} logs, {} RUM events to fit --max-disk-gb",
+                        pruned.spans, pruned.logs, pruned.rum_events
+                    );
+                }
+            }
+            let retention = Retention {
+                max_age: (retention_hours > 0)
+                    .then(|| Duration::from_secs(retention_hours.saturating_mul(3_600))),
+                every: Duration::from_secs(prune_interval_secs),
+                disk_limited: max_disk_bytes.is_some(),
             };
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .max_blocking_threads(8)
                 .enable_all()
                 .build()?;
-            runtime.block_on(serve(
-                store,
-                auth,
-                listen,
-                retention_hours,
-                Duration::from_secs(prune_interval_secs),
-            ))?;
+            runtime.block_on(serve(store, auth, listen, retention))?;
         }
         Command::Sourcemaps { action } => run_sourcemaps(action)?,
         Command::Bench {
@@ -210,6 +241,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             skip_rss,
             tail_seconds,
             heatmap_spans,
+            ring_events,
         } => {
             if cfg!(debug_assertions) {
                 eprintln!(
@@ -223,6 +255,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 measure_rss: !skip_rss,
                 tail_seconds,
                 heatmap_spans,
+                ring_events,
             })?;
             if !passed {
                 return Ok(ExitCode::FAILURE);
@@ -236,19 +269,14 @@ async fn serve(
     store: PulseStore,
     auth: Auth,
     listen: SocketAddr,
-    retention_hours: u64,
-    prune_every: Duration,
+    retention: Retention,
 ) -> std::io::Result<()> {
     let shared = Arc::new(Mutex::new(store));
     let listener = TcpListener::bind(listen).await?;
     // The bench harness and scripts parse this banner for the bound address.
     println!("lumen-pulse listening on http://{}", listener.local_addr()?);
-    if retention_hours > 0 {
-        tokio::spawn(server::retention_loop(
-            Arc::clone(&shared),
-            Duration::from_secs(retention_hours.saturating_mul(3_600)),
-            prune_every,
-        ));
+    if retention.max_age.is_some() || retention.disk_limited {
+        tokio::spawn(maintenance::run(Arc::clone(&shared), retention));
     }
     server::serve_with_auth(listener, shared, auth, async {
         let _ = tokio::signal::ctrl_c().await;

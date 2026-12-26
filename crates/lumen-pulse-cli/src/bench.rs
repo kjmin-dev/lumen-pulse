@@ -3,13 +3,16 @@
 //! Run it from a release build (`cargo run --release -p lumen-pulse -- bench`); debug builds are
 //! an order of magnitude slower and will not meet the targets.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lumen_pulse_storage::{HeatmapWindow, LogRecord, PulseStore, SpanRecord, StorageError};
+use lumen_pulse_storage::{
+    HeatmapWindow, LogRecord, PulseStore, SpanRecord, StorageError, database_disk_bytes,
+};
 use serde_json::json;
 
 pub const SPAN_BATCH: usize = 5_000;
@@ -22,6 +25,9 @@ pub const TAIL_LOAD_PER_SEC: usize = 2_000;
 pub const TAIL_GATE_P99_MS: f64 = 25.0;
 /// Latency-heatmap gate: p95 of `GET /api/heatmap`'s computation over an hour of spans.
 pub const HEATMAP_GATE_P95_MS: f64 = 250.0;
+/// Disk-ring gate: `--max-disk-gb` in bytes, and how far disk use may go past it.
+pub const RING_MAX_BYTES: u64 = 150_000_000;
+pub const RING_GATE_OVERSHOOT_PCT: f64 = 5.0;
 /// Heatmap computations timed (half unfiltered, half `service:` filtered).
 const HEATMAP_RUNS: usize = 20;
 
@@ -35,6 +41,8 @@ pub struct BenchOptions {
     pub tail_seconds: u64,
     /// Spans over one hour for the latency-heatmap gate; 0 skips it.
     pub heatmap_spans: usize,
+    /// Events over seven days for the disk-ring gate; 0 skips it.
+    pub ring_events: usize,
 }
 
 struct Gate {
@@ -59,22 +67,29 @@ pub fn run(options: &BenchOptions) -> Result<bool, Box<dyn std::error::Error>> {
         )?);
     }
     // Loading the query gates' million-row databases is not measured, so they load side by side,
-    // next to the idle server whose memory (not speed) is measured. Queries are then timed one
-    // gate after the other.
+    // next to the gates that measure disk and memory use rather than speed. Queries are then
+    // timed one gate after the other.
     let (logs_db, heatmap_db, idle_db) = (path("logs.db"), path("heatmap.db"), path("idle.db"));
-    let (logs, heatmap, idle) = std::thread::scope(|scope| {
+    let ring_db = path("ring.db");
+    let (logs, heatmap, ring, idle) = std::thread::scope(|scope| {
         let logs = scope.spawn(|| load_logs(&logs_db, options.log_rows));
         let heatmap = scope.spawn(|| {
             (options.heatmap_spans > 0)
                 .then(|| load_heatmap_spans(&heatmap_db, options.heatmap_spans))
                 .transpose()
         });
+        let ring = scope.spawn(|| {
+            (options.ring_events > 0)
+                .then(|| disk_ring(&ring_db, options.ring_events))
+                .transpose()
+                .map_err(|err| err.to_string())
+        });
         let idle = options
             .measure_rss
             .then(|| idle_rss(&idle_db))
             .transpose()
             .map_err(|err| err.to_string());
-        (logs.join(), heatmap.join(), idle)
+        (logs.join(), heatmap.join(), ring.join(), idle)
     });
     let logs = logs.map_err(|_| "loading logs panicked")??;
     gates.push(fts_log_filter(
@@ -86,6 +101,7 @@ pub fn run(options: &BenchOptions) -> Result<bool, Box<dyn std::error::Error>> {
     if let Some(spans) = heatmap.map_err(|_| "loading heatmap spans panicked")?? {
         gates.push(latency_heatmap(&spans, options.heatmap_spans)?);
     }
+    gates.extend(ring.map_err(|_| "the disk ring panicked")??);
     gates.extend(idle?);
 
     println!("| Gate | Workload | Measured | Target | Result |");
@@ -327,6 +343,120 @@ fn latency_heatmap(store: &PulseStore, spans: usize) -> Result<Gate, Box<dyn std
         measured: format!("p95 {p95:.1} ms (p50 {:.1} ms)", percentile(&timings, 50)),
         target: format!("p95 <= {HEATMAP_GATE_P95_MS} ms"),
         passed: warm.total == spans as u64 && p95 <= HEATMAP_GATE_P95_MS,
+    })
+}
+
+/// 1 KiB of hex digits: the attributes of a typical instrumented request, which deflate to half.
+fn random_hex(next: &mut impl FnMut() -> u64) -> String {
+    let mut hex = String::with_capacity(1_024);
+    for _ in 0..64 {
+        let _ = write!(hex, "{:016x}", next());
+    }
+    hex
+}
+
+/// Seven days of telemetry (one batch of spans and one of logs per step, timestamps spread evenly)
+/// into a store limited to [`RING_MAX_BYTES`], with `serve`'s retention running next to it. Disk
+/// use is measured from the outside after every step.
+fn disk_ring(db: &Path, events: usize) -> Result<Gate, Box<dyn std::error::Error>> {
+    const DAYS: i64 = 7;
+    const STEP_EVENTS: usize = 200;
+    let steps = events.div_ceil(STEP_EVENTS * 2).max(1);
+    let started = Instant::now();
+    let step_ms = DAYS * 24 * HOUR_MS / steps as i64;
+    let mut store = PulseStore::open(db)?;
+    store.set_max_disk_bytes(RING_MAX_BYTES)?;
+    let store = std::sync::Mutex::new(store);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let lock = || store.lock().map_err(|_| "store lock poisoned".to_owned());
+
+    let ingest = || -> Result<(u64, u64), String> {
+        let (mut peak, mut low) = (0, u64::MAX);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..steps {
+            let at = |i: usize| T0 + step as i64 * step_ms + i as i64;
+            let trace = |n: u64| format!("{n:016x}{:016x}", n.rotate_left(17));
+            let traces: Vec<u64> = (0..STEP_EVENTS.div_ceil(4)).map(|_| next()).collect();
+            let spans: Vec<SpanRecord> = (0..STEP_EVENTS)
+                .map(|i| SpanRecord {
+                    trace_id: trace(traces[i / 4]),
+                    span_id: format!("{:016x}", next()),
+                    parent_span_id: None,
+                    service: SERVICES[i % SERVICES.len()].to_owned(),
+                    name: format!("GET /api/items/{}", i % 50),
+                    status: "ok".to_owned(),
+                    started_at_ms: at(i),
+                    duration_ms: (next() % 400) as f64,
+                    attributes: json!({ "http.route": "/api/items/{id}", "payload": random_hex(&mut next) }),
+                })
+                .collect();
+            let logs: Vec<LogRecord> = (0..STEP_EVENTS)
+                .map(|i| LogRecord {
+                    timestamp_ms: at(i),
+                    service: SERVICES[i % SERVICES.len()].to_owned(),
+                    severity: "INFO".to_owned(),
+                    trace_id: Some(trace(traces[i / 4])),
+                    body: (0..8)
+                        .map(|_| WORDS[(next() % WORDS.len() as u64) as usize])
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    attributes: json!({ "payload": random_hex(&mut next) }),
+                })
+                .collect();
+            lock()?.ingest_spans(&spans).map_err(|e| e.to_string())?;
+            lock()?.ingest_logs(&logs).map_err(|e| e.to_string())?;
+            let used = database_disk_bytes(db);
+            peak = peak.max(used);
+            // The ring has filled up once the first half is written.
+            if step > steps / 2 {
+                low = low.min(used);
+            }
+        }
+        Ok((peak, low))
+    };
+    let (outcome, retention) = std::thread::scope(|scope| {
+        let retention = scope.spawn(|| -> Result<(), String> {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::maintenance::prune(&store, None)?;
+                std::thread::sleep(crate::maintenance::DISK_CHECK_EVERY);
+            }
+            Ok(())
+        });
+        let outcome = ingest();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        (outcome, retention.join())
+    });
+    retention.map_err(|_| "retention panicked")??;
+    let (peak, low) = outcome?;
+    let (spans, logs, _) = lock()?.counts()?;
+    let pct = |bytes: u64| bytes as f64 / RING_MAX_BYTES as f64 * 100.0;
+    let written = steps * STEP_EVENTS;
+    Ok(Gate {
+        name: "Disk ring",
+        workload: format!(
+            "7 days of synthetic telemetry in {steps} steps ({written} spans, {written} logs) with a {} MB limit",
+            RING_MAX_BYTES / 1_000_000
+        ),
+        measured: format!(
+            "peak {:.1}%, never below {:.1}% once full; newest {spans} spans and {logs} logs kept ({:.0} s)",
+            pct(peak),
+            pct(low),
+            started.elapsed().as_secs_f64()
+        ),
+        target: format!(
+            "peak <= {:.0}% of the limit",
+            100.0 + RING_GATE_OVERSHOOT_PCT
+        ),
+        // The limit must have been reached, and must not cost more telemetry than needed.
+        passed: pct(peak) <= 100.0 + RING_GATE_OVERSHOOT_PCT
+            && pct(low) >= 90.0
+            && (spans as usize) < written,
     })
 }
 

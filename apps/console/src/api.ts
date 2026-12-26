@@ -97,6 +97,26 @@ export interface StoreStats {
   readonly sourcemaps: number;
   /** Open `/api/tail` streams. */
   readonly tailSubscribers: number;
+  readonly disk: DiskUsage;
+  /** `null` when the server runs without `--backup-url`. */
+  readonly backup: BackupStatus | null;
+}
+
+export interface DiskUsage {
+  /** Database file and WAL. */
+  readonly usedBytes: number;
+  /** Part of `usedBytes` that is free for new telemetry. */
+  readonly freeBytes: number;
+  /** `--max-disk-gb` in bytes. */
+  readonly maxBytes: number | null;
+}
+
+export interface BackupStatus {
+  readonly lastSuccessMs: number | null;
+  /** Why the last run failed, until one succeeds again. */
+  readonly lastError: string | null;
+  readonly segments: number;
+  readonly uploadedBytes: number;
 }
 
 export class ApiError extends Error {

@@ -1,5 +1,6 @@
 import { parseFilterDsl } from '@lumen-pulse/web';
 import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
+import { StorageStatus } from './StorageStatus.js';
 import { fetchLogs, fetchRollups, fetchSpans, fetchStats } from './api.js';
 import { ExceptionStack } from './ExceptionStack.js';
 import { HeatmapPanel, type OpenTrace } from './HeatmapPanel.js';
@@ -83,6 +84,7 @@ export function App() {
             {stats.data
               ? `${stats.data.spans.toLocaleString()} spans · ${stats.data.logs.toLocaleString()} logs · ${stats.data.rumEvents.toLocaleString()} RUM beacons${stats.data.sourcemaps > 0 ? ` · ${stats.data.sourcemaps.toLocaleString()} maps` : ''}`
               : (stats.error ?? 'connecting…')}
+            {stats.data && <StorageStatus disk={stats.data.disk} backup={stats.data.backup} />}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">

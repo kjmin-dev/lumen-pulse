@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::checkpoint::{BACKSTOP_FRAMES, Checkpointer};
+
+mod checkpoint;
 mod heatmap;
 pub use heatmap::{
     EXEMPLAR_CELLS_PER_COLUMN, HeatmapError, HeatmapExemplar, HeatmapWindow, HeatmapWindowError,
@@ -22,6 +25,10 @@ pub const ROLLUP_BUCKET_MS: i64 = 10_000;
 /// pre-versioning layout (spans keyed by `span_id` alone, whole-millisecond durations), which
 /// [`PulseStore::open`] migrates in place.
 pub const SCHEMA_VERSION: i64 = 4;
+/// Upper bound of the writer's page cache, filled on demand (SQLite's default is 2 MiB). A
+/// 5,000-span batch dirties more pages than the default holds, so SQLite wrote pages to the WAL
+/// mid-transaction, read them back, and wrote them again.
+const PAGE_CACHE_KIB: i64 = 8 * 1024;
 /// Service name reported by [`PulseStore::compute_combined_rollups`] buckets.
 pub const ALL_SERVICES: &str = "*";
 
@@ -215,10 +222,12 @@ pub struct LatencyRollupBucket {
 }
 
 pub struct PulseStore {
+    /// Runs WAL checkpoints off the commit path; `None` in memory, or when it could not start
+    /// (SQLite then checkpoints inside commits). Declared before `conn` so that `conn` closes
+    /// last, which checkpoints and removes the WAL.
+    checkpointer: Option<Checkpointer>,
     conn: Connection,
-    /// Reused zlib state: allocating a fresh deflate window per attribute blob dominated
-    /// ingestion cost.
-    deflate: AttrCompressor,
+    deflate: AttrCompressors,
 }
 
 /// Spans are keyed by `(trace_id, span_id)`: span ids are only unique within a trace. The
@@ -245,18 +254,40 @@ impl PulseStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
         let mut store = Self {
+            checkpointer: None,
             conn,
-            deflate: AttrCompressor::new(),
+            deflate: AttrCompressors::default(),
         };
         store.init_schema()?;
+        store.start_checkpointer();
         Ok(store)
+    }
+
+    fn start_checkpointer(&mut self) {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+            return;
+        };
+        if let Ok(checkpointer) = Checkpointer::spawn(Path::new(path)) {
+            let _ = self
+                .conn
+                .pragma_update(None, "wal_autocheckpoint", BACKSTOP_FRAMES);
+            self.checkpointer = Some(checkpointer);
+        }
+    }
+
+    /// Every write calls this after its commit, so the WAL is checkpointed in the background.
+    fn committed(&self) {
+        if let Some(checkpointer) = &self.checkpointer {
+            checkpointer.committed();
+        }
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
         let mut store = Self {
+            checkpointer: None,
             conn,
-            deflate: AttrCompressor::new(),
+            deflate: AttrCompressors::default(),
         };
         store.init_schema()?;
         Ok(store)
@@ -268,6 +299,8 @@ impl PulseStore {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;",
         )?;
+        self.conn
+            .pragma_update(None, "cache_size", -PAGE_CACHE_KIB)?;
         // IMMEDIATE takes the write lock up front, so two processes opening the same v0
         // database cannot both decide to migrate it.
         let tx = self
@@ -375,6 +408,7 @@ impl PulseStore {
         &mut self,
         spans: &[SpanRecord],
     ) -> Result<Vec<i64>, StorageError> {
+        let attributes = self.deflate.compress_all(spans, |span| &span.attributes)?;
         let tx = self.conn.transaction()?;
         let mut rowids = Vec::with_capacity(spans.len());
         {
@@ -384,8 +418,7 @@ impl PulseStore {
                     started_at_ms, duration_us, attrs_deflate
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
-            for span in spans {
-                let compressed = self.deflate.compress_json(&span.attributes)?;
+            for (span, compressed) in spans.iter().zip(&attributes) {
                 rowids.push(stmt.insert(params![
                     span.trace_id,
                     span.span_id,
@@ -400,6 +433,7 @@ impl PulseStore {
             }
         }
         tx.commit()?;
+        self.committed();
         Ok(rowids)
     }
 
@@ -413,6 +447,7 @@ impl PulseStore {
         &mut self,
         logs: &[LogRecord],
     ) -> Result<Vec<i64>, StorageError> {
+        let attributes = self.deflate.compress_all(logs, |log| &log.attributes)?;
         let tx = self.conn.transaction()?;
         let mut rowids = Vec::with_capacity(logs.len());
         {
@@ -422,8 +457,7 @@ impl PulseStore {
             )?;
             let mut insert_fts =
                 tx.prepare_cached("INSERT INTO logs_fts (rowid, body) VALUES (?1, ?2)")?;
-            for log in logs {
-                let compressed = self.deflate.compress_json(&log.attributes)?;
+            for (log, compressed) in logs.iter().zip(&attributes) {
                 let rowid = insert_log.insert(params![
                     log.timestamp_ms,
                     log.service,
@@ -437,6 +471,7 @@ impl PulseStore {
             }
         }
         tx.commit()?;
+        self.committed();
         Ok(rowids)
     }
 
@@ -577,6 +612,7 @@ impl PulseStore {
             }
         }
         tx.commit()?;
+        self.committed();
         Ok(events.len())
     }
 
@@ -797,6 +833,7 @@ impl PulseStore {
             params![cutoff_ms],
         )?;
         tx.commit()?;
+        self.committed();
         Ok(PruneReport {
             spans,
             logs,
@@ -832,7 +869,7 @@ impl PulseStore {
         uploaded_at_ms: i64,
         raw_json: &[u8],
     ) -> Result<SourceMapMeta, StorageError> {
-        let compressed = self.deflate.compress_bytes(raw_json)?;
+        let compressed = self.deflate.first().compress_bytes(raw_json)?;
         let raw_bytes = i64::try_from(raw_json.len()).unwrap_or(i64::MAX);
         let clean_debug_id = debug_id.map(str::trim).filter(|s| !s.is_empty());
         let id: i64 = self.conn.query_row(
@@ -856,6 +893,7 @@ impl PulseStore {
             ],
             |r| r.get(0),
         )?;
+        self.committed();
         Ok(SourceMapMeta {
             id,
             release: release.to_owned(),
@@ -1138,6 +1176,60 @@ impl FtsTokenizer {
 }
 
 /// zlib (RFC 1950) attribute codec with a reusable deflate state and scratch buffer.
+/// Batches with at least this many records per thread are compressed in parallel: below it,
+/// starting a thread costs more than it saves.
+const RECORDS_PER_COMPRESSOR: usize = 512;
+const MAX_COMPRESSORS: usize = 4;
+
+/// Reused zlib states, one per compression thread: allocating a fresh deflate window per
+/// attribute blob dominated ingestion cost. Small batches only ever create the first.
+#[derive(Default)]
+struct AttrCompressors(Vec<AttrCompressor>);
+
+impl AttrCompressors {
+    fn first(&mut self) -> &mut AttrCompressor {
+        if self.0.is_empty() {
+            self.0.push(AttrCompressor::new());
+        }
+        &mut self.0[0]
+    }
+
+    /// Compresses every record's attributes, in order. Deflate is about a quarter of the cost of
+    /// storing a span, so large batches split it across threads before their transaction opens.
+    fn compress_all<T: Sync>(
+        &mut self,
+        records: &[T],
+        attributes: impl Fn(&T) -> &Value + Copy + Send,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let threads = (records.len() / RECORDS_PER_COMPRESSOR)
+            .min(MAX_COMPRESSORS)
+            .min(std::thread::available_parallelism().map_or(1, usize::from));
+        if threads <= 1 {
+            return self.first().compress_chunk(records, attributes);
+        }
+        if self.0.len() < threads {
+            self.0.resize_with(threads, AttrCompressor::new);
+        }
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = records
+                .chunks(records.len().div_ceil(threads))
+                .zip(&mut self.0)
+                .map(|(chunk, compressor)| {
+                    scope.spawn(move || compressor.compress_chunk(chunk, attributes))
+                })
+                .collect();
+            let mut blobs = Vec::with_capacity(records.len());
+            for worker in workers {
+                let chunk = worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                blobs.extend(chunk);
+            }
+            Ok(blobs)
+        })
+    }
+}
+
 struct AttrCompressor {
     state: Compress,
     json: Vec<u8>,
@@ -1149,6 +1241,17 @@ impl AttrCompressor {
             state: Compress::new(Compression::fast(), true),
             json: Vec::with_capacity(1024),
         }
+    }
+
+    fn compress_chunk<T>(
+        &mut self,
+        records: &[T],
+        attributes: impl Fn(&T) -> &Value,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        records
+            .iter()
+            .map(|record| self.compress_json(attributes(record)))
+            .collect()
     }
 
     fn compress_json(&mut self, value: &Value) -> Result<Vec<u8>, StorageError> {

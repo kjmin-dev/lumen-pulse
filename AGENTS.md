@@ -25,6 +25,7 @@
 5. **Live tail mirrors stored search.** `ParsedQuery::matches_span` / `matches_log_fields` plus FTS5 phrases from `FtsTokenizer` must select exactly what `compile_span_sql` / `compile_log_sql` select; change both together and keep the differential tests in `crates/lumen-pulse-storage/src/tests.rs` passing. Records are published only after they commit, in commit order (take `TailHub::sequencer` before releasing the store lock) so `Last-Event-ID` rowid cursors never skip a record; resume replays go through the same `compile_*_sql` clauses; and tail queues stay bounded in frames and bytes (lagging subscribers skip, never block ingestion).
 6. **Tokens before bodies.** `--ingest-token`, `--read-token`, and `--sentry-key` are checked in `server::handle` before a request body is read, compared in constant time, and never logged; `/healthz`, CORS preflights, and `/v1/rum` stay open.
 7. **Schema changes bump `SCHEMA_VERSION`** in `lumen-pulse-storage` with an in-place migration from every older version and a test that opens a database in the old layout.
+8. **No `fsync` on the commit path.** WAL checkpoints run on `lumen-pulse-storage`'s checkpoint thread; every new write path must call `PulseStore::committed()` after its commit. Keep the bundled SQLite at 3.51.3 or newer (WAL-reset corruption bug).
 
 ## Commands
 

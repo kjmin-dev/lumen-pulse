@@ -182,7 +182,6 @@ impl PulseStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(bound))?;
         while let Some(row) = rows.next()? {
-            let rowid: i64 = row.get(0)?;
             let started_at_ms: i64 = row.get(1)?;
             let duration_us: i64 = row.get(2)?;
             let column = usize::try_from((started_at_ms - start_ms) / column_ms)
@@ -191,7 +190,10 @@ impl PulseStore {
             let latency = latency_index(duration_us);
             let cell = column * LATENCY_ROWS + latency;
             counts_all[cell] = counts_all[cell].saturating_add(1);
-            slowest[cell] = slowest[cell].max((duration_us, rowid));
+            // Most spans are not their cell's slowest: skip reading their rowids.
+            if duration_us >= slowest[cell].0 {
+                slowest[cell] = slowest[cell].max((duration_us, row.get(0)?));
+            }
             row_lo = row_lo.min(latency);
             row_hi = row_hi.max(latency);
             total += 1;

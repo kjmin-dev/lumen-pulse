@@ -10,6 +10,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+lumen-pulse-backup = { path = "crates/lumen-pulse-backup" }
 lumen-pulse-otlp = { path = "crates/lumen-pulse-otlp" }
 lumen-pulse-query = { path = "crates/lumen-pulse-query" }
 lumen-pulse-sourcemap = { path = "crates/lumen-pulse-sourcemap" }
@@ -24,8 +25,9 @@ hyper = { version = "1.13.0", default-features = false, features = ["http1", "se
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 percent-encoding = "2.3.2"
 prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
+ring = "0.17.14"
 ruzstd = "0.9.1"
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "serialize"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
@@ -39,6 +41,7 @@ tokio = { version = "1.54.1", features = [
   "sync",
   "time",
 ] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

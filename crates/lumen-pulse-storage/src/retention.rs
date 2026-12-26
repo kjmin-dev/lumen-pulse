@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use super::{PruneReport, PulseStore, StorageError};
 use crate::checkpoint::{BACKSTOP_FRAMES, wal_checkpoint};
+use crate::segment::rotate_database_id;
 
 /// Smallest accepted disk limit: below it one ingest transaction is a large share of the disk.
 pub const MIN_DISK_BYTES: u64 = 100_000_000;
@@ -125,7 +126,7 @@ impl PulseStore {
         if pages.total > limit.file_pages + limit.file_pages / 25 && pages.free > 0 {
             // SQLite may renumber `spans` rowids here, so backups start over under a new id.
             self.conn.execute_batch("VACUUM")?;
-            self.rotate_database_id()?;
+            rotate_database_id(&self.conn)?;
             // The file itself shrinks when a checkpoint has seen the smaller database.
             wal_checkpoint(&self.conn, "TRUNCATE")?;
         }

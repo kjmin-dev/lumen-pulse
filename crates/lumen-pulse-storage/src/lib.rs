@@ -16,12 +16,14 @@ use crate::retention::{DiskLimit, last_span_rowid, max_span_rowid};
 mod checkpoint;
 mod heatmap;
 mod retention;
+mod segment;
 pub use heatmap::{
     EXEMPLAR_CELLS_PER_COLUMN, HeatmapError, HeatmapExemplar, HeatmapWindow, HeatmapWindowError,
     LatencyHeatmap, MAX_HEATMAP_COLUMNS, MAX_HEATMAP_RANGE_MS, ROWS_PER_OCTAVE, latency_row,
     row_lower_us,
 };
 pub use retention::{DiskUsage, MIN_DISK_BYTES, database_disk_bytes};
+pub use segment::{BackupCursor, ImportReport, Segment, SegmentReader, SourcemapVersion};
 
 pub const ROLLUP_BUCKET_MS: i64 = 10_000;
 /// `PRAGMA user_version` of the current schema. Version 0 is either a fresh database or the
@@ -49,6 +51,8 @@ pub enum StorageError {
         "database schema version {found} is newer than this lumen-pulse supports ({SCHEMA_VERSION})"
     )]
     UnsupportedSchema { found: i64 },
+    #[error("not a backup segment this lumen-pulse can read (version {found})")]
+    UnsupportedSegment { found: i64 },
     #[error("disk limit of {max_bytes} bytes is below the minimum of {MIN_DISK_BYTES}")]
     DiskLimitTooSmall { max_bytes: u64 },
     #[error("source maps may use at most {max_bytes} bytes, half of the disk limit")]
@@ -265,6 +269,14 @@ const SPANS_DDL_V2: &str = "CREATE TABLE IF NOT EXISTS spans_v2 (
 const NEW_DATABASE_ID: &str = "printf('%012x', CAST(unixepoch('subsec') * 1000 AS INTEGER))
                                || lower(hex(randomblob(8)))";
 
+fn read_database_id(conn: &Connection) -> Result<String, StorageError> {
+    Ok(conn.query_row(
+        "SELECT value FROM meta WHERE key = 'database_id'",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 const SPAN_COLUMNS: &str = "trace_id, span_id, parent_span_id, service, name, status,
                     started_at_ms, duration_us, attrs_deflate";
 const LOG_COLUMNS: &str =
@@ -402,9 +414,10 @@ impl PulseStore {
              CREATE INDEX IF NOT EXISTS idx_sourcemaps_basename ON sourcemaps(basename, release);
              CREATE INDEX IF NOT EXISTS idx_sourcemaps_debug_id ON sourcemaps(debug_id) WHERE debug_id IS NOT NULL;
 
+             -- BLOB affinity stores every value as it is given.
              CREATE TABLE IF NOT EXISTS meta (
                  key TEXT PRIMARY KEY,
-                 value ANY NOT NULL
+                 value BLOB NOT NULL
              ) WITHOUT ROWID;",
         )?;
         tx.execute(
@@ -536,22 +549,10 @@ impl PulseStore {
         Ok((last_span_rowid(&self.conn)?, log))
     }
 
-    /// Identifies this database in backups; see [`Self::rotate_database_id`].
+    /// Identifies this database in backups. It changes when its rowids may have, and a copy of
+    /// the file keeps it.
     pub fn database_id(&self) -> Result<String, StorageError> {
-        Ok(self.conn.query_row(
-            "SELECT value FROM meta WHERE key = 'database_id'",
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Gives the database a new id, so that its next backup starts from scratch.
-    pub(crate) fn rotate_database_id(&self) -> Result<(), StorageError> {
-        self.conn.execute(
-            &format!("UPDATE meta SET value = {NEW_DATABASE_ID} WHERE key = 'database_id'"),
-            [],
-        )?;
-        Ok(())
+        read_database_id(&self.conn)
     }
 
     /// Spans `query` selects with rowids in `(after, upto]`, oldest first: the newest `limit`

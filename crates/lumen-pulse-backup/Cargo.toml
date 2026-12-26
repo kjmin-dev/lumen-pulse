@@ -1,0 +1,23 @@
+[package]
+name = "lumen-pulse-backup"
+description = "Incremental backups of a Lumen Pulse database to S3-compatible object storage, and restores."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+lumen-pulse-storage.workspace = true
+ring.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

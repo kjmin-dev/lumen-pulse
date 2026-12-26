@@ -17,6 +17,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+lumen-pulse-backup.workspace = true
 lumen-pulse-otlp.workspace = true
 lumen-pulse-query.workspace = true
 lumen-pulse-sourcemap.workspace = true

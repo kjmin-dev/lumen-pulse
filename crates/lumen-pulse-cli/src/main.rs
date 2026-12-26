@@ -1,4 +1,5 @@
 mod auth;
+mod backup;
 mod bench;
 mod maintenance;
 mod seed;
@@ -13,10 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use lumen_pulse_backup::Backup;
 use lumen_pulse_storage::PulseStore;
 use tokio::net::TcpListener;
 
 use crate::auth::{Auth, AuthConfig};
+use crate::backup::{ServiceArgs, SharedBackupStatus};
 use crate::maintenance::Retention;
 
 #[derive(Debug, Parser)]
@@ -80,6 +83,39 @@ enum Command {
         #[arg(long, env = "LUMEN_PULSE_SENTRY_KEY", hide_env_values = true,
               value_parser = clap::builder::NonEmptyStringValueParser::new())]
         sentry_key: Option<String>,
+        /// Back the database up to `s3://bucket/prefix`, incrementally, at startup and then
+        /// every `--backup-interval-secs`.
+        #[arg(long, env = "LUMEN_PULSE_BACKUP_URL")]
+        backup_url: Option<String>,
+        #[command(flatten)]
+        backup_service: ServiceArgs,
+        /// Seconds between backups.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+        backup_interval_secs: u64,
+        /// Delete backup segments uploaded more than this many hours ago (0 keeps everything).
+        #[arg(long, default_value_t = 0)]
+        backup_retention_hours: u64,
+    },
+    /// Back a database up once, continuing its previous backup.
+    Backup {
+        /// Path to the SQLite database file; a server may be using it.
+        db: PathBuf,
+        /// `s3://bucket/prefix`
+        url: String,
+        #[command(flatten)]
+        service: ServiceArgs,
+    },
+    /// Download a backup into a new database file.
+    Restore {
+        /// `s3://bucket/prefix`
+        url: String,
+        /// Path of the database file to create.
+        db: PathBuf,
+        /// Which database to restore, if several were backed up to the same place.
+        #[arg(long)]
+        database_id: Option<String>,
+        #[command(flatten)]
+        service: ServiceArgs,
     },
     /// Upload, list, or apply ECMA-426 source maps stored in a database.
     Sourcemaps {
@@ -200,6 +236,10 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             ingest_token,
             read_token,
             sentry_key,
+            backup_url,
+            backup_service,
+            backup_interval_secs,
+            backup_retention_hours,
         } => {
             let auth = Auth::new(AuthConfig {
                 ingest_token,
@@ -220,6 +260,19 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     );
                 }
             }
+            let backup = match backup_url {
+                Some(_) if db.as_os_str() == ":memory:" => {
+                    return Err("--backup-url needs a database file".into());
+                }
+                Some(url) => Some(backup::spawn(
+                    backup_service.target(url)?,
+                    &db,
+                    Duration::from_secs(backup_interval_secs),
+                    (backup_retention_hours > 0)
+                        .then(|| Duration::from_secs(backup_retention_hours.saturating_mul(3_600))),
+                )?),
+                None => None,
+            };
             let retention = Retention {
                 max_age: (retention_hours > 0)
                     .then(|| Duration::from_secs(retention_hours.saturating_mul(3_600))),
@@ -231,7 +284,26 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .max_blocking_threads(8)
                 .enable_all()
                 .build()?;
-            runtime.block_on(serve(store, auth, listen, retention))?;
+            runtime.block_on(serve(store, auth, listen, retention, backup))?;
+        }
+        Command::Backup { db, url, service } => {
+            if !db.try_exists()? {
+                return Err(format!("`{}` does not exist", db.display()).into());
+            }
+            // Creates or migrates the schema that backups read.
+            let _store = PulseStore::open(&db)?;
+            let report = Backup::new(service.target(url)?, &db)?.run(server::now_ms(), None)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Restore {
+            url,
+            db,
+            database_id,
+            service,
+        } => {
+            let target = service.target(url)?;
+            let report = lumen_pulse_backup::restore(target, database_id.as_deref(), &db)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Sourcemaps { action } => run_sourcemaps(action)?,
         Command::Bench {
@@ -270,6 +342,7 @@ async fn serve(
     auth: Auth,
     listen: SocketAddr,
     retention: Retention,
+    backup: Option<SharedBackupStatus>,
 ) -> std::io::Result<()> {
     let shared = Arc::new(Mutex::new(store));
     let listener = TcpListener::bind(listen).await?;
@@ -278,7 +351,7 @@ async fn serve(
     if retention.max_age.is_some() || retention.disk_limited {
         tokio::spawn(maintenance::run(Arc::clone(&shared), retention));
     }
-    server::serve_with_auth(listener, shared, auth, async {
+    server::serve_with(listener, shared, auth, backup, async {
         let _ = tokio::signal::ctrl_c().await;
         eprintln!("lumen-pulse: shutting down");
     })
@@ -368,4 +441,24 @@ fn collect_map_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> std::io::
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_limits_are_decimal_gigabytes() {
+        assert_eq!(parse_disk_gb("20"), Ok(20_000_000_000));
+        assert_eq!(parse_disk_gb("0.1"), Ok(100_000_000));
+        for bad in ["0", "0.05", "-1", "NaN", "10GB", ""] {
+            assert!(parse_disk_gb(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn command_line_is_consistent() {
+        use clap::CommandFactory as _;
+        Cli::command().debug_assert();
+    }
 }

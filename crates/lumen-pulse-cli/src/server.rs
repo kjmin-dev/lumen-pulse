@@ -11,7 +11,7 @@
 //! | `GET /api/rollups`          | 10s p50/p95/max buckets (`service`, `sinceMs`, `combined=true`)   |
 //! | `GET /api/heatmap?q=`       | Span counts per time column × log latency row, with exemplars    |
 //! | `GET /api/tail?q=&kind=`    | Server-Sent Events live tail of matching spans/logs ([`crate::tail`]) |
-//! | `GET /api/stats`            | Stored row counts                                                |
+//! | `GET /api/stats`            | Stored row counts, disk use, and backup status                   |
 //! | `/api/session`              | `GET` whether a sign-in is needed; `POST {token}` signs in; `DELETE` |
 //! | `GET /healthz`              | Liveness                                                         |
 //!
@@ -21,7 +21,7 @@
 //! ([`crate::auth`]).
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::header::{
@@ -47,6 +47,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::auth::{Access, Auth, SentryEndpoint, cleared_session_cookie, parse_sentry_route};
+use crate::backup::SharedBackupStatus;
 use crate::symbolicate::{
     SourceMapCache, exception_log_from_rum, exception_log_from_sentry, resolve_and_symbolicate,
 };
@@ -69,6 +70,8 @@ pub struct AppState {
     pub tail: TailHub,
     pub auth: Auth,
     pub sourcemaps: SourceMapCache,
+    /// `None` without `--backup-url`.
+    pub backup: Option<SharedBackupStatus>,
 }
 
 impl AppState {
@@ -90,6 +93,7 @@ impl AppState {
             tail: TailHub::starting_at(start),
             auth,
             sourcemaps: SourceMapCache::new(),
+            backup: None,
         }
     }
 }
@@ -127,17 +131,21 @@ pub async fn serve(
     store: SharedStore,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    serve_with_auth(listener, store, Auth::disabled(), shutdown).await
+    serve_with(listener, store, Auth::disabled(), None, shutdown).await
 }
 
-/// [`serve`] with access control.
-pub async fn serve_with_auth(
+/// [`serve`] with access control, and the status of backups for `/api/stats`.
+pub async fn serve_with(
     listener: TcpListener,
     store: SharedStore,
     auth: Auth,
+    backup: Option<SharedBackupStatus>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let state = Arc::new(AppState::with_auth(store, auth));
+    let state = Arc::new(AppState {
+        backup,
+        ..AppState::with_auth(store, auth)
+    });
     tokio::pin!(shutdown);
     loop {
         let (stream, _) = tokio::select! {
@@ -550,12 +558,20 @@ pub fn route(state: &AppState, req: &ApiRequest) -> HttpResponse {
         "/api/stats" => with_store(store, |s| {
             let (spans, logs, rum_events) = s.counts()?;
             let sourcemaps = s.sourcemap_count()?;
+            let backup = state.backup.as_ref().map(|status| {
+                status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            });
             Ok(json!({
                 "spans": spans,
                 "logs": logs,
                 "rumEvents": rum_events,
                 "sourcemaps": sourcemaps,
                 "tailSubscribers": state.tail.subscriber_count(),
+                "disk": s.disk_usage()?,
+                "backup": backup,
             }))
         }),
         p => match p.strip_prefix("/api/traces/") {
@@ -673,6 +689,7 @@ fn storage_error(err: &StorageError) -> HttpResponse {
         | StorageError::Json(_)
         | StorageError::Io(_)
         | StorageError::DiskLimitTooSmall { .. }
+        | StorageError::UnsupportedSegment { .. }
         | StorageError::UnsupportedSchema { .. } => StatusCode::INTERNAL_SERVER_ERROR,
     };
     json_reply(status, &json!({ "error": err.to_string() }))

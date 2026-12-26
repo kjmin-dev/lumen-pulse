@@ -141,3 +141,35 @@ impl Batches<'_> {
         Ok(outcome)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use lumen_pulse_storage::LogRecord;
+
+    use super::*;
+
+    #[test]
+    fn a_pass_deletes_old_telemetry_in_batches_and_keeps_the_rest() {
+        let mut store = PulseStore::open_in_memory().expect("open");
+        let logs: Vec<LogRecord> = (0..3_000)
+            .map(|i| LogRecord {
+                timestamp_ms: i,
+                service: "checkout".to_owned(),
+                severity: "INFO".to_owned(),
+                trace_id: None,
+                body: "line".to_owned(),
+                attributes: serde_json::json!({}),
+            })
+            .collect();
+        store.ingest_logs(&logs).expect("logs");
+        let store = Mutex::new(store);
+
+        let pass = prune(&store, Some(2_500)).expect("age pass");
+        assert_eq!((pass.age.logs, pass.disk.total()), (2_500, 0));
+        assert_eq!(prune(&store, Some(2_500)).expect("again"), Pass::default());
+        // Without a limit there is nothing to do for the disk.
+        assert_eq!(prune(&store, None).expect("disk pass"), Pass::default());
+        let kept = store.lock().expect("lock").counts().expect("counts");
+        assert_eq!(kept, (0, 500, 0));
+    }
+}

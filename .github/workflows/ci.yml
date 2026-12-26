@@ -9,7 +9,8 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a pull request replaces its running checks; every main commit gets a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -22,57 +23,67 @@ jobs:
   docs-and-workflows:
     name: Docs and workflows
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup
         with:
-          install_args: node actionlint shellcheck
+          tools: node actionlint shellcheck
       - run: mise run check:docs
       - run: mise run check:workflows
 
   js:
     name: TypeScript
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup
         with:
-          install_args: node pnpm
+          tools: node pnpm
       - run: mise run check:js
 
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup
         with:
-          install_args: rust
-      - uses: Swatinem/rust-cache@v2
+          tools: rust
+          rust-workspaces: .
       - run: mise run check:rust
 
   gates:
     name: Performance gates
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup
         with:
-          install_args: rust
-      - uses: Swatinem/rust-cache@v2
+          tools: rust
+          rust-workspaces: .
       - run: mise run bench
 
   sdk-e2e:
     name: SDK interop (Node.js, Go, Rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup
         with:
-          install_args: node pnpm rust go
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
+          tools: node pnpm rust go
+          rust-workspaces: |
             . -> target
             e2e/sdk/rust -> target
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-${{ hashFiles('mise.toml', 'e2e/sdk/go/**') }}
+          restore-keys: go-${{ runner.os }}-
       - run: mise run e2e:sdk

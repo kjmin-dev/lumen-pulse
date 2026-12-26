@@ -1135,3 +1135,55 @@ fn migrates_v3_databases_to_v4_with_sourcemaps() {
     assert!(!store.delete_sourcemap(m1.id).expect("delete again"));
     assert_eq!(store.sourcemap_count().expect("count after del"), 1);
 }
+
+#[test]
+fn large_batches_keep_each_records_own_attributes() {
+    // Enough records for every compression thread, in uneven chunks.
+    let count = MAX_COMPRESSORS * RECORDS_PER_COMPRESSOR + 7;
+    let spans: Vec<SpanRecord> = (0..count)
+        .map(|i| SpanRecord {
+            attributes: json!({ "seq": i, "path": format!("/items/{}", i * 31) }),
+            ..span("t", &format!("{i:016x}"), None, i as i64)
+        })
+        .collect();
+    let logs: Vec<LogRecord> = (0..count)
+        .map(|i| LogRecord {
+            attributes: json!({ "seq": i }),
+            ..log(i as i64, None, "bulk")
+        })
+        .collect();
+    let mut store = PulseStore::open_in_memory().expect("open");
+    store.ingest_spans(&spans).expect("spans");
+    store.ingest_logs(&logs).expect("logs");
+
+    let mut stored = store.query_spans("| limit 10000").expect("query spans");
+    stored.reverse();
+    assert_eq!(stored, spans);
+    let stored = store.query_logs_dsl("| limit 10000").expect("query logs");
+    let seqs: Vec<i64> = stored
+        .iter()
+        .rev()
+        .filter_map(|l| l.attributes["seq"].as_i64())
+        .collect();
+    assert_eq!(seqs, (0..count as i64).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_file_backed_store_checkpoints_in_the_background_and_reopens_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("pulse.db");
+    let mut store = PulseStore::open(&path).expect("open");
+    assert!(store.checkpointer.is_some());
+    for batch in 0..20 {
+        let spans: Vec<SpanRecord> = (0..500)
+            .map(|i| span(&format!("t{batch}"), &format!("{i:016x}"), None, i))
+            .collect();
+        store.ingest_spans(&spans).expect("ingest");
+    }
+    drop(store);
+    assert!(!dir.path().join("pulse.db-wal").exists());
+    let store = PulseStore::open(&path).expect("reopen");
+    assert_eq!(store.counts().expect("counts"), (10_000, 0, 0));
+    let memory = PulseStore::open_in_memory().expect("memory");
+    assert!(memory.checkpointer.is_none());
+}

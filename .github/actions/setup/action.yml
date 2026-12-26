@@ -1,0 +1,27 @@
+name: Set up tools
+description: Install pinned mise tools, with cached Rust toolchain and build artifacts.
+inputs:
+  tools:
+    description: Space-separated mise tools to install.
+    required: true
+  rust-workspaces:
+    description: Cargo workspaces to cache build artifacts for; empty for jobs without Rust.
+    default: ''
+runs:
+  using: composite
+  steps:
+    # mise installs Rust through rustup, outside the directory mise-action caches.
+    - if: inputs.rust-workspaces != ''
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+        key: rustup-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}
+    - uses: jdx/mise-action@v5
+      with:
+        install_args: ${{ inputs.tools }}
+    - if: inputs.rust-workspaces != ''
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: ${{ inputs.rust-workspaces }}

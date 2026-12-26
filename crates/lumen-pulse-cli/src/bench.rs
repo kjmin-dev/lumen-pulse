@@ -49,30 +49,44 @@ struct Gate {
 /// Returns `Ok(true)` when all gates pass.
 pub fn run(options: &BenchOptions) -> Result<bool, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let mut gates = vec![span_ingestion(
-        &dir.path().join("spans.db"),
-        options.span_batches,
-    )?];
-    gates.push(fts_log_filter(
-        &dir.path().join("logs.db"),
-        options.log_rows,
-        options.fts_queries,
-    )?);
-    if options.heatmap_spans > 0 {
-        gates.push(latency_heatmap(
-            &dir.path().join("heatmap.db"),
-            options.heatmap_spans,
-        )?);
-    }
+    let path = |name: &str| dir.path().join(name);
+    // The gates that write are timed first, on an otherwise idle machine and disk.
+    let mut gates = vec![span_ingestion(&path("spans.db"), options.span_batches)?];
     if options.tail_seconds > 0 {
         gates.push(live_tail(
-            &dir.path().join("tail.db"),
+            &path("tail.db"),
             Duration::from_secs(options.tail_seconds),
         )?);
     }
-    if options.measure_rss {
-        gates.push(idle_rss(&dir.path().join("idle.db"))?);
+    // Loading the query gates' million-row databases is not measured, so they load side by side,
+    // next to the idle server whose memory (not speed) is measured. Queries are then timed one
+    // gate after the other.
+    let (logs_db, heatmap_db, idle_db) = (path("logs.db"), path("heatmap.db"), path("idle.db"));
+    let (logs, heatmap, idle) = std::thread::scope(|scope| {
+        let logs = scope.spawn(|| load_logs(&logs_db, options.log_rows));
+        let heatmap = scope.spawn(|| {
+            (options.heatmap_spans > 0)
+                .then(|| load_heatmap_spans(&heatmap_db, options.heatmap_spans))
+                .transpose()
+        });
+        let idle = options
+            .measure_rss
+            .then(|| idle_rss(&idle_db))
+            .transpose()
+            .map_err(|err| err.to_string());
+        (logs.join(), heatmap.join(), idle)
+    });
+    let logs = logs.map_err(|_| "loading logs panicked")??;
+    gates.push(fts_log_filter(
+        &logs,
+        options.log_rows,
+        options.fts_queries,
+    )?);
+    drop(logs);
+    if let Some(spans) = heatmap.map_err(|_| "loading heatmap spans panicked")?? {
+        gates.push(latency_heatmap(&spans, options.heatmap_spans)?);
     }
+    gates.extend(idle?);
 
     println!("| Gate | Workload | Measured | Target | Result |");
     println!("| --- | --- | --- | --- | --- |");
@@ -170,7 +184,7 @@ const NEEDLES: [&str; 4] = [
     "token expired",
 ];
 
-fn fts_log_filter(db: &Path, rows: usize, queries: usize) -> Result<Gate, StorageError> {
+fn load_logs(db: &Path, rows: usize) -> Result<PulseStore, StorageError> {
     const CHUNK: usize = 50_000;
     let mut store = PulseStore::open(db)?;
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -210,7 +224,10 @@ fn fts_log_filter(db: &Path, rows: usize, queries: usize) -> Result<Gate, Storag
         store.ingest_logs(&chunk)?;
         written += n;
     }
+    Ok(store)
+}
 
+fn fts_log_filter(store: &PulseStore, rows: usize, queries: usize) -> Result<Gate, StorageError> {
     let mut timings = Vec::with_capacity(queries);
     let mut matched = 0_usize;
     for q in 0..queries {
@@ -236,11 +253,11 @@ fn fts_log_filter(db: &Path, rows: usize, queries: usize) -> Result<Gate, Storag
     })
 }
 
-/// `GET /api/heatmap` over one hour of spans (120 columns of 30 s): the whole hour, and one of
-/// five services, timed on the storage call the route makes.
-fn latency_heatmap(db: &Path, spans: usize) -> Result<Gate, Box<dyn std::error::Error>> {
-    const HOUR_MS: i64 = 3_600_000;
-    const T0: i64 = 1_764_590_000_000;
+const HOUR_MS: i64 = 3_600_000;
+const T0: i64 = 1_764_590_000_000;
+
+/// One hour of `spans` spans across five services for [`latency_heatmap`].
+fn load_heatmap_spans(db: &Path, spans: usize) -> Result<PulseStore, StorageError> {
     let mut store = PulseStore::open(db)?;
     let services = ["checkout", "catalog", "payments", "frontend", "auth"];
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -275,6 +292,12 @@ fn latency_heatmap(db: &Path, spans: usize) -> Result<Gate, Box<dyn std::error::
             .collect();
         store.ingest_spans(&batch)?;
     }
+    Ok(store)
+}
+
+/// `GET /api/heatmap` over one hour of spans (120 columns of 30 s): the whole hour, and one of
+/// five services, timed on the storage call the route makes.
+fn latency_heatmap(store: &PulseStore, spans: usize) -> Result<Gate, Box<dyn std::error::Error>> {
     let window = HeatmapWindow {
         from_ms: T0,
         to_ms: T0 + HOUR_MS,
@@ -604,7 +627,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let spans = span_ingestion(&dir.path().join("s.db"), 1).expect("spans");
         assert!(spans.measured.ends_with("spans/sec"));
-        let logs = fts_log_filter(&dir.path().join("l.db"), 40_000, 8).expect("logs");
+        let store = load_logs(&dir.path().join("l.db"), 40_000).expect("load logs");
+        let logs = fts_log_filter(&store, 40_000, 8).expect("logs");
         assert!(logs.workload.contains("40000 log rows"));
         assert!(
             !logs.workload.contains("(0 hits)"),

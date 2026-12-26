@@ -60,14 +60,20 @@ stage      := "limit" uint_1_to_10000
 
 | Gate                      | Workload                                                                                                           | Target                                         | Enforced by                                   |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------- | --------------------------------------------- |
-| Batch span ingestion      | 5,000 spans per transaction on local NVMe                                                                          | Throughput >= 50,000 spans/sec                 | `mise run bench` (CI job `Performance gates`) |
+| Batch span ingestion      | 5,000 spans per transaction, file-backed WAL                                                                       | Throughput >= 50,000 spans/sec                 | `mise run bench` (CI job `Performance gates`) |
 | FTS5 + service log filter | 1,000,000 stored log rows, selective 2-word phrase                                                                 | Query p95 <= 8 ms                              | `mise run bench` (CI job `Performance gates`) |
 | Live tail latency         | 2,000 events/sec (spans + logs) with one `/api/tail` subscriber (service filter + FTS5 text term), file-backed WAL | Ingest-to-stream p99 <= 25 ms, nothing dropped | `mise run bench` (CI job `Performance gates`) |
 | Latency heatmap           | 1,000,000 spans over one hour (log-uniform latencies with a slow tail), 120 columns, all spans and one service     | `/api/heatmap` matrix p95 <= 250 ms            | `mise run bench` (CI job `Performance gates`) |
 | Idle memory footprint     | `lumen-pulse serve` with warm WAL connection                                                                       | RSS <= 25 MB                                   | `mise run bench` (CI job `Performance gates`) |
 | Browser SDK size          | `@lumen-pulse/web` production bundle                                                                               | <= 3 KB gzip                                   | `packages/web/test/size.test.ts` (`check:js`) |
 
-`lumen-pulse bench` runs each server gate against a fresh temporary database from a release build and exits non-zero on any miss. Attribute blobs reuse one zlib `Compress` state per store: allocating a deflate window per span was the dominant ingestion cost.
+`lumen-pulse bench` runs each server gate against a fresh temporary database from a release build and exits non-zero on any miss. The ingestion and live-tail gates run first on an idle machine; the two query gates' million-row databases then load side by side (loading is not measured) and are queried one after the other.
+
+What keeps ingestion within the gates on slow disks and CPUs:
+
+- **Checkpoints stay off the commit path.** SQLite's automatic checkpoint runs inside the commit that crosses 1,000 WAL frames and waits for two `fsync`s while the store lock is held: on a cloud disk that stalled the live tail for up to 370 ms. `PulseStore` instead wakes a checkpoint thread after each commit. It has its own connection and runs `PASSIVE` checkpoints, which never block the writer, once 1,000 frames are pending. If commits never pause long enough for the WAL to restart, the commit that brings it to 8,192 frames (32 MiB) waits for the pass in progress and checkpoints the rest itself, so the WAL never exceeds that by more than one transaction. This needs SQLite >= 3.51.3, because older versions can corrupt a database that one connection writes while another checkpoints it ([WAL-reset bug](https://sqlite.org/wal.html#walresetbug)); a test pins the bundled version.
+- **An 8 MiB page cache** (filled on demand) holds a 5,000-span batch, which SQLite's 2 MiB default spilled to the WAL and read back mid-transaction.
+- **Attribute blobs** reuse their zlib `Compress` states, since allocating a deflate window per span was the dominant ingestion cost. Batches of 1,024 records or more are compressed on up to four threads before their transaction opens.
 
 ## 6. OTLP/HTTP ingestion
 

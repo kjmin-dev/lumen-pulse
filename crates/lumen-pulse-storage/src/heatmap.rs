@@ -34,6 +34,17 @@ const COLUMN_STEPS_MS: [i64; 17] = [
     1_800_000, 3_600_000, 7_200_000, 21_600_000, 43_200_000, 86_400_000,
 ];
 
+/// `2^(1/8)` to `2^(7/8)`: where the rows within a doubling begin.
+const STEP_EDGES: [f64; 7] = [
+    1.090_507_732_665_257_7,
+    1.189_207_115_002_721,
+    1.296_839_554_651_009_6,
+    std::f64::consts::SQRT_2,
+    1.542_210_825_407_940_7,
+    1.681_792_830_507_429,
+    1.834_008_086_409_342_4,
+];
+
 /// The latency row of a duration: `floor(8 * log2(max(duration_us, 1)))`.
 pub fn latency_row(duration_us: u64) -> i32 {
     let us = duration_us.max(1);
@@ -41,9 +52,11 @@ pub fn latency_row(duration_us: u64) -> i32 {
     let octave = us.ilog2();
     #[allow(clippy::cast_precision_loss)] // ratios in [1, 2) need only a few bits
     let ratio = us as f64 / (1_u64 << octave) as f64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0..8
-    let step =
-        ((ratio.log2() * f64::from(ROWS_PER_OCTAVE)).floor() as u32).min(ROWS_PER_OCTAVE - 1);
+    // `floor(8 · log2(ratio))`, without the logarithm: a heatmap does this for every span.
+    let step: u32 = STEP_EDGES
+        .iter()
+        .map(|edge| u32::from(ratio >= *edge))
+        .sum();
     #[allow(clippy::cast_possible_wrap)] // at most 63 * 8 + 7
     let row = (octave * ROWS_PER_OCTAVE + step) as i32;
     row
@@ -182,6 +195,7 @@ impl PulseStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(bound))?;
         while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
             let started_at_ms: i64 = row.get(1)?;
             let duration_us: i64 = row.get(2)?;
             let column = usize::try_from((started_at_ms - start_ms) / column_ms)
@@ -190,10 +204,7 @@ impl PulseStore {
             let latency = latency_index(duration_us);
             let cell = column * LATENCY_ROWS + latency;
             counts_all[cell] = counts_all[cell].saturating_add(1);
-            // Most spans are not their cell's slowest: skip reading their rowids.
-            if duration_us >= slowest[cell].0 {
-                slowest[cell] = slowest[cell].max((duration_us, row.get(0)?));
-            }
+            slowest[cell] = slowest[cell].max((duration_us, rowid));
             row_lo = row_lo.min(latency);
             row_hi = row_hi.max(latency);
             total += 1;

@@ -1224,3 +1224,18 @@ fn migrates_v4_databases_to_v5_with_a_stable_database_id() {
     let other = PulseStore::open_in_memory().expect("other");
     assert_ne!(other.database_id().expect("id"), id);
 }
+
+#[test]
+fn latency_rows_equal_the_logarithm() {
+    let by_logarithm = |us: u64| (8.0 * (us as f64).log2()).floor() as i32;
+    for us in 1..=200_000 {
+        assert_eq!(latency_row(us), by_logarithm(us), "{us}");
+    }
+    // Both sides of every row edge, up to 13 days.
+    for row in 0..320 {
+        let edge = row_lower_us(row).ceil() as u64;
+        for us in edge.saturating_sub(1).max(1)..=edge + 1 {
+            assert_eq!(latency_row(us), by_logarithm(us), "{us}");
+        }
+    }
+}

@@ -365,7 +365,7 @@ fn disk_ring(db: &Path, events: usize) -> Result<Gate, Box<dyn std::error::Error
     let started = Instant::now();
     let step_ms = DAYS * 24 * HOUR_MS / steps as i64;
     let mut store = PulseStore::open(db)?;
-    store.set_max_disk_bytes(RING_MAX_BYTES)?;
+    store.set_max_disk_bytes(Some(RING_MAX_BYTES))?;
     let store = std::sync::Mutex::new(store);
     let done = std::sync::atomic::AtomicBool::new(false);
     let lock = || store.lock().map_err(|_| "store lock poisoned".to_owned());

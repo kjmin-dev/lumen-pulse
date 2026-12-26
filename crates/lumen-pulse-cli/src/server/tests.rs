@@ -1386,7 +1386,7 @@ async fn sentry_key_is_checked_before_body_over_tcp() {
 #[tokio::test]
 async fn stats_report_the_disk_limit_and_backup_health() {
     let mut store = PulseStore::open_in_memory().expect("open");
-    store.set_max_disk_bytes(200_000_000).expect("limit");
+    store.set_max_disk_bytes(Some(200_000_000)).expect("limit");
     let status = SharedBackupStatus::default();
     let state = AppState {
         backup: Some(Arc::clone(&status)),

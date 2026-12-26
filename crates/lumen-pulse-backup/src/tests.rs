@@ -510,6 +510,14 @@ fn a_failed_restore_leaves_nothing_behind() {
         .collect();
     assert_eq!(left, Vec::<String>::new());
 
+    // Neither over a database, nor next to the WAL of one that is gone.
+    let stale = fixture.dir.path().join("gone.db-wal");
+    std::fs::write(&stale, b"frames").expect("stale WAL");
+    let err = fixture.restore("gone.db", None).err().expect("stale WAL");
+    assert!(
+        err.to_string().contains("gone.db-wal` already exists"),
+        "{err}"
+    );
     let existing = restore(
         target(&fixture.endpoint),
         None,

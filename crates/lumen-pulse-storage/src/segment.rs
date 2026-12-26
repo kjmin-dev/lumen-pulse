@@ -8,7 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Statement, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
+};
 use serde::Serialize;
 
 use super::{NEW_DATABASE_ID, PulseStore, StorageError};
@@ -131,19 +133,7 @@ impl SegmentReader {
 
     /// The upload ids kept by [`Self::record_upload`].
     pub fn recorded_uploads(&self) -> Result<Vec<String>, StorageError> {
-        let recorded: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'backup_uploads'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(recorded
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect())
+        recorded_uploads(&self.conn)
     }
 
     /// Records in the database that upload `next` is about to follow `last` (empty for the first).
@@ -154,16 +144,18 @@ impl SegmentReader {
     /// may have started.
     pub fn record_upload(&self, last: &str, next: &str) -> Result<(), StorageError> {
         const RECENT: usize = 8;
-        let mut ids = self.recorded_uploads()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut ids = recorded_uploads(&tx)?;
         ids.retain(|id| id != last);
         ids.drain(..ids.len().saturating_sub(RECENT));
         ids.insert(0, last.to_owned());
         ids.push(next.to_owned());
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO meta (key, value) VALUES ('backup_uploads', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [ids.join(" ")],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -237,6 +229,21 @@ impl SegmentReader {
         copy_range(&self.conn, &segment, &SOURCEMAPS, id - 1, id, &mut left)?;
         serialize(&mut segment)
     }
+}
+
+fn recorded_uploads(conn: &Connection) -> Result<Vec<String>, StorageError> {
+    let recorded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'backup_uploads'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(recorded
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
 }
 
 pub(crate) fn rotate_database_id(conn: &Connection) -> Result<(), StorageError> {

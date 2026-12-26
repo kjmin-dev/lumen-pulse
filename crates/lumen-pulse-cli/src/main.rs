@@ -251,14 +251,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             } else {
                 PulseStore::open(&db)?
             };
-            if let Some(max_bytes) = max_disk_bytes {
-                let pruned = store.set_max_disk_bytes(max_bytes)?;
-                if pruned.total() > 0 {
-                    eprintln!(
-                        "lumen-pulse retention: pruned {} spans, {} logs, {} RUM events to fit --max-disk-gb",
-                        pruned.spans, pruned.logs, pruned.rum_events
-                    );
-                }
+            let pruned = store.set_max_disk_bytes(max_disk_bytes)?;
+            if pruned.total() > 0 {
+                eprintln!(
+                    "lumen-pulse retention: pruned {} spans, {} logs, {} RUM events to fit --max-disk-gb",
+                    pruned.spans, pruned.logs, pruned.rum_events
+                );
             }
             let backup = match backup_url {
                 Some(_) if db.as_os_str() == ":memory:" => {

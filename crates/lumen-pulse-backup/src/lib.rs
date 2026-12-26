@@ -331,11 +331,16 @@ pub fn restore(
     database_id: Option<&str>,
     path: &Path,
 ) -> Result<ImportReport, BackupError> {
-    if path.try_exists()? {
-        return Err(BackupError::Config(format!(
-            "`{}` already exists",
-            path.display()
-        )));
+    // A WAL left behind by another database would be replayed over the restored one.
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        if Path::new(&name).try_exists()? {
+            return Err(BackupError::Config(format!(
+                "`{}` already exists",
+                Path::new(&name).display()
+            )));
+        }
     }
     let (s3, prefix) = target.connect()?;
     let root = find_backup(&s3, &prefix, database_id)?;
@@ -358,8 +363,7 @@ pub fn restore(
         let database = gunzip(&key, &s3.get(&key)?)?;
         report += store.import_segment(&database)?;
     }
-    // Closing checkpoints and removes the WAL, which leaves a single file.
-    drop(store);
+    store.close()?;
     std::fs::rename(&partial, path)?;
     Ok(report)
 }

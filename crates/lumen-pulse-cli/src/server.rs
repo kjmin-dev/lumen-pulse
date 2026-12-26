@@ -689,6 +689,7 @@ fn storage_error(err: &StorageError) -> HttpResponse {
         | StorageError::Json(_)
         | StorageError::Io(_)
         | StorageError::DiskLimitTooSmall { .. }
+        | StorageError::InUse
         | StorageError::UnsupportedSegment { .. }
         | StorageError::UnsupportedSchema { .. } => StatusCode::INTERNAL_SERVER_ERROR,
     };

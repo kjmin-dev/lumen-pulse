@@ -51,6 +51,8 @@ pub enum StorageError {
         "database schema version {found} is newer than this lumen-pulse supports ({SCHEMA_VERSION})"
     )]
     UnsupportedSchema { found: i64 },
+    #[error("the database is in use by another connection")]
+    InUse,
     #[error("not a backup segment this lumen-pulse can read (version {found})")]
     UnsupportedSegment { found: i64 },
     #[error("disk limit of {max_bytes} bytes is below the minimum of {MIN_DISK_BYTES}")]
@@ -293,7 +295,23 @@ impl PulseStore {
         };
         store.init_schema()?;
         store.start_checkpointer();
+        store.load_disk_limit()?;
         Ok(store)
+    }
+
+    /// Closes the database, leaving everything in its one file. Merely dropping the store does the
+    /// same, but cannot report that it failed (a full disk, say) and the WAL is still needed.
+    pub fn close(self) -> Result<(), StorageError> {
+        let Self {
+            checkpointer, conn, ..
+        } = self;
+        drop(checkpointer);
+        let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy {
+            return Err(StorageError::InUse);
+        }
+        conn.close().map_err(|(_, err)| err)?;
+        Ok(())
     }
 
     fn start_checkpointer(&mut self) {
@@ -451,7 +469,8 @@ impl PulseStore {
     ) -> Result<Vec<i64>, StorageError> {
         let attributes = self.deflate.compress_all(spans, |span| &span.attributes)?;
         let payload = spans.iter().zip(&attributes).map(|(span, attributes)| {
-            span.trace_id.len() + span.span_id.len() + span.name.len() + attributes.len()
+            // The ids are in the primary key's index too.
+            2 * (span.trace_id.len() + span.span_id.len()) + span.name.len() + attributes.len()
         });
         self.make_room(spans.len(), payload.sum());
         let tx = self
@@ -509,7 +528,8 @@ impl PulseStore {
         let payload = logs
             .iter()
             .zip(&attributes)
-            .map(|(log, attributes)| log.body.len() + attributes.len());
+            // Twice for the FTS5 index.
+            .map(|(log, attributes)| 2 * log.body.len() + attributes.len());
         self.make_room(logs.len(), payload.sum());
         let tx = self.conn.transaction()?;
         let mut rowids = Vec::with_capacity(logs.len());

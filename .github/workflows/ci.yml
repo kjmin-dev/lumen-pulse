@@ -68,14 +68,14 @@ jobs:
       - run: mise run bench
 
   sdk-e2e:
-    name: SDK interop (Node.js, Go, Rust)
+    name: SDK and S3 interop
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
-          tools: node pnpm rust go
+          tools: node pnpm rust go aqua:versity/versitygw
           rust-workspaces: |
             . -> target
             e2e/sdk/rust -> target
@@ -87,3 +87,4 @@ jobs:
           key: go-${{ runner.os }}-${{ hashFiles('mise.toml', 'e2e/sdk/go/**') }}
           restore-keys: go-${{ runner.os }}-
       - run: mise run e2e:sdk
+      - run: mise run e2e:backup

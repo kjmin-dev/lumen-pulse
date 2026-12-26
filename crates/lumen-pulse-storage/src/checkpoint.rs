@@ -19,9 +19,9 @@ use rusqlite::{Connection, OpenFlags};
 
 /// Checkpoint once this many WAL frames (4 KiB pages) are not yet in the database file.
 const TRIGGER_FRAMES: i64 = 1_000;
-/// Backstop: at this WAL length (32 MiB) SQLite checkpoints inside the commit after all. A writer
-/// that commits during every background checkpoint would otherwise never let the WAL restart.
-pub(crate) const BACKSTOP_FRAMES: i64 = 8_192;
+/// Backstop: the commit that brings the WAL to this length (32 MiB) checkpoints it after all. A
+/// writer that commits during every background pass would otherwise never let the WAL restart.
+const BACKSTOP_FRAMES: i64 = 8_192;
 /// Passive passes in a row before waiting for the next commit. Each pass only copies what was
 /// committed during the previous one, so they quickly catch up with the writer.
 const CATCH_UP_PASSES: usize = 4;
@@ -36,12 +36,34 @@ struct Signal {
 struct Shared {
     signal: Mutex<Signal>,
     wake: Condvar,
+    /// Held during a pass. SQLite allows one checkpoint at a time and a `PASSIVE` one gives up
+    /// instead of waiting, so the backstop waits here for the thread's pass to end.
+    pass: Mutex<()>,
 }
 
 impl Shared {
     fn update(&self, change: impl FnOnce(&mut Signal)) {
         change(&mut self.signal.lock().unwrap_or_else(PoisonError::into_inner));
         self.wake.notify_one();
+    }
+
+    fn passive_pass(&self, conn: &Connection) -> rusqlite::Result<()> {
+        let _pass = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
+        wal_checkpoint(conn, "PASSIVE").map(drop)
+    }
+
+    /// Brings the database up to date with the WAL if enough of it is pending.
+    fn catch_up(&self, conn: &Connection) -> rusqlite::Result<()> {
+        if wal_checkpoint(conn, "NOOP")?.pending() < TRIGGER_FRAMES {
+            return Ok(());
+        }
+        for _ in 0..CATCH_UP_PASSES {
+            self.passive_pass(conn)?;
+            if wal_checkpoint(conn, "NOOP")?.pending() <= 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Blocks until a commit (`true`) or a stop request (`false`).
@@ -65,8 +87,9 @@ pub(crate) struct Checkpointer {
 }
 
 impl Checkpointer {
-    /// Starts checkpointing the WAL database at `path`.
-    pub(crate) fn spawn(path: &Path) -> std::io::Result<Self> {
+    /// Takes over checkpointing the WAL database at `path` from its writer's automatic
+    /// checkpoints.
+    pub(crate) fn spawn(path: &Path, writer: &Connection) -> std::io::Result<Self> {
         let conn = connect(path).map_err(std::io::Error::other)?;
         let shared = Arc::new(Shared::default());
         let thread = std::thread::Builder::new()
@@ -77,19 +100,31 @@ impl Checkpointer {
                     while shared.wait() {
                         // A failed pass is retried after the next commit, and the backstop
                         // covers a connection that keeps failing.
-                        let _ = catch_up(&conn);
+                        let _ = shared.catch_up(&conn);
                     }
                 }
             })?;
+        writer
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .map_err(std::io::Error::other)?;
         Ok(Self {
             shared,
             thread: Some(thread),
         })
     }
 
-    /// Tells the thread that the WAL grew.
-    pub(crate) fn committed(&self) {
-        self.shared.update(|s| s.committed = true);
+    /// Call after every commit on `writer`: wakes the thread, or checkpoints right here once the
+    /// WAL has reached the backstop. Nothing commits meanwhile, so that pass covers the whole
+    /// WAL and the next commit restarts it.
+    pub(crate) fn committed(&self, writer: &Connection) {
+        let full =
+            wal_checkpoint(writer, "NOOP").is_ok_and(|frames| frames.total >= BACKSTOP_FRAMES);
+        if full {
+            // The data is committed either way; a failed pass is retried by the next commit.
+            let _ = self.shared.passive_pass(writer);
+        } else {
+            self.shared.update(|s| s.committed = true);
+        }
     }
 }
 
@@ -137,19 +172,6 @@ pub(crate) fn wal_checkpoint(conn: &Connection, mode: &str) -> rusqlite::Result<
     })
 }
 
-fn catch_up(conn: &Connection) -> rusqlite::Result<()> {
-    if wal_checkpoint(conn, "NOOP")?.pending() < TRIGGER_FRAMES {
-        return Ok(());
-    }
-    for _ in 0..CATCH_UP_PASSES {
-        wal_checkpoint(conn, "PASSIVE")?;
-        if wal_checkpoint(conn, "NOOP")?.pending() <= 0 {
-            break;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -166,16 +188,14 @@ mod tests {
              CREATE TABLE junk (bytes BLOB NOT NULL);",
         )
         .expect("schema");
-        let checkpointer = Checkpointer::spawn(path).expect("spawn");
-        conn.pragma_update(None, "wal_autocheckpoint", BACKSTOP_FRAMES)
-            .expect("backstop");
+        let checkpointer = Checkpointer::spawn(path, &conn).expect("spawn");
         (checkpointer, conn)
     }
 
     fn write(checkpointer: &Checkpointer, conn: &Connection, bytes: i64) {
         conn.execute("INSERT INTO junk VALUES (randomblob(?1))", [bytes])
             .expect("insert");
-        checkpointer.committed();
+        checkpointer.committed(conn);
     }
 
     #[test]
@@ -225,8 +245,8 @@ mod tests {
         let wal = std::fs::metadata(dir.path().join("t.db-wal"))
             .expect("wal")
             .len();
-        // The backstop needs the checkpoint lock, so it can lose a few commits to the thread.
-        let bound = 2 * u64::try_from(BACKSTOP_FRAMES).expect("frames") * FRAME_BYTES;
+        // One more commit (1 MiB and its overflow-page headers) can follow the last short WAL.
+        let bound = (u64::try_from(BACKSTOP_FRAMES).expect("frames") + 300) * FRAME_BYTES;
         assert!(wal <= bound, "WAL is {wal} bytes, bound {bound}");
     }
 

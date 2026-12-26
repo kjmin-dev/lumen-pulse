@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::checkpoint::{BACKSTOP_FRAMES, Checkpointer};
+use crate::checkpoint::Checkpointer;
 
 mod checkpoint;
 mod heatmap;
@@ -267,18 +267,13 @@ impl PulseStore {
         let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
             return;
         };
-        if let Ok(checkpointer) = Checkpointer::spawn(Path::new(path)) {
-            let _ = self
-                .conn
-                .pragma_update(None, "wal_autocheckpoint", BACKSTOP_FRAMES);
-            self.checkpointer = Some(checkpointer);
-        }
+        self.checkpointer = Checkpointer::spawn(Path::new(path), &self.conn).ok();
     }
 
     /// Every write calls this after its commit, so the WAL is checkpointed in the background.
     fn committed(&self) {
         if let Some(checkpointer) = &self.checkpointer {
-            checkpointer.committed();
+            checkpointer.committed(&self.conn);
         }
     }
 

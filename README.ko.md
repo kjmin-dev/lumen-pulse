@@ -52,7 +52,7 @@ lumen-pulse restore s3://my-bucket/pulse restored.db \
   --backup-endpoint https://<account>.r2.cloudflarestorage.com
 ```
 
-- `--max-disk-gb`는 `--retention-hours`와 별개로, 오래된 데이터부터 지워 DB와 WAL을 이 크기 안에 유지합니다. 최솟값은 0.1입니다. 기존 DB보다 작은 한도로 시작하면 넘치는 데이터는 삭제됩니다.
+- `--max-disk-gb`는 `--retention-hours`와 별개로, 오래된 데이터부터 지워 DB와 WAL을 이 크기 안에 유지합니다. 최솟값은 0.1입니다. 기존 DB보다 작은 한도로 시작하면 넘치는 데이터는 삭제됩니다. 소스맵은 삭제하지 않으며 한도의 절반까지 쓸 수 있습니다.
 - `--backup-url`은 시작할 때, 그리고 `--backup-interval-secs`(기본 300초)마다 새로 쌓인 데이터만 올립니다. `lumen-pulse backup pulse.db s3://…`는 같은 작업을 한 번만 실행합니다.
 - `--backup-retention-hours`를 지정하지 않으면 백업을 계속 보관합니다.
 - 리전은 `--backup-region` 또는 `AWS_REGION`으로 지정합니다. 기본값은 `us-east-1`이고, 엔드포인트를 지정하면 `auto`입니다.

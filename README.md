@@ -61,7 +61,7 @@ lumen-pulse restore s3://my-bucket/pulse restored.db \
   --backup-endpoint https://<account>.r2.cloudflarestorage.com
 ```
 
-- `--max-disk-gb` keeps the database and its WAL within that size by deleting the oldest telemetry first, on top of `--retention-hours`. The minimum is 0.1. Starting with a limit below the size of an existing database deletes what does not fit.
+- `--max-disk-gb` keeps the database and its WAL within that size by deleting the oldest telemetry first, on top of `--retention-hours`. The minimum is 0.1. Starting with a limit below the size of an existing database deletes what does not fit. Source maps are never deleted and may take up to half of the limit.
 - `--backup-url` uploads what is new at startup and every `--backup-interval-secs` (default 300), so a lost disk costs at most that much telemetry. `lumen-pulse backup pulse.db s3://…` does the same once.
 - Backups are kept forever unless you set `--backup-retention-hours`.
 - `--backup-region` (or `AWS_REGION`) defaults to `us-east-1`, and to `auto` with an endpoint. For R2, pass `--backup-region auto` if `AWS_REGION` is set to something else.

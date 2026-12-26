@@ -58,8 +58,28 @@ async function startServer(): Promise<{ base: string; stop: () => void }> {
   return { base, stop: () => server.kill() };
 }
 
+async function buildGoExporter(): Promise<string> {
+  const out = join(await mkdtemp(join(tmpdir(), 'lumen-pulse-e2e-')), 'sdk-e2e-go');
+  console.error('building Go exporter…');
+  await run('go', ['build', '-o', out, '.'], { cwd: join(sdkDir, 'go') });
+  return out;
+}
+
+async function buildRustExporter(): Promise<string> {
+  const manifest = join(sdkDir, 'rust/Cargo.toml');
+  console.error('building Rust exporter…');
+  await run('cargo', ['build', '--release', '--locked', '--manifest-path', manifest], {
+    maxBuffer: 64 << 20,
+  });
+  return join(sdkDir, 'rust/target/release/sdk-e2e-rust');
+}
+
 async function buildVariants(): Promise<Variant[]> {
   const variants: Variant[] = [];
+  const [goBin, rustBin] = await Promise.all([
+    only.has('go') ? buildGoExporter() : undefined,
+    only.has('rust') ? buildRustExporter() : undefined,
+  ]);
   if (only.has('node')) {
     for (const mode of ['proto', 'json', 'proto-gzip', 'json-gzip', 'proto-zstd', 'json-zstd']) {
       variants.push({
@@ -71,31 +91,22 @@ async function buildVariants(): Promise<Variant[]> {
       });
     }
   }
-  if (only.has('go')) {
-    const out = join(await mkdtemp(join(tmpdir(), 'lumen-pulse-e2e-')), 'sdk-e2e-go');
-    console.error('building Go exporter…');
-    await run('go', ['build', '-o', out, '.'], { cwd: join(sdkDir, 'go') });
+  if (goBin) {
     for (const [mode, service] of [
       ['plain', 'e2e-go'],
       ['gzip', 'e2e-go-gzip'],
       ['zstd', 'e2e-go-zstd'],
     ] as const) {
-      variants.push({ sdk: 'go', label: `Go ${mode}`, service, command: out, args: [mode] });
+      variants.push({ sdk: 'go', label: `Go ${mode}`, service, command: goBin, args: [mode] });
     }
   }
-  if (only.has('rust')) {
-    const manifest = join(sdkDir, 'rust/Cargo.toml');
-    console.error('building Rust exporter…');
-    await run('cargo', ['build', '--release', '--locked', '--manifest-path', manifest], {
-      maxBuffer: 64 << 20,
-    });
-    const bin = join(sdkDir, 'rust/target/release/sdk-e2e-rust');
+  if (rustBin) {
     for (const mode of ['proto', 'json', 'proto-gzip', 'json-gzip', 'proto-zstd']) {
       variants.push({
         sdk: 'rust',
         label: `Rust ${mode}`,
         service: `e2e-rust-${mode}`,
-        command: bin,
+        command: rustBin,
         args: [mode],
       });
     }
